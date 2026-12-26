@@ -1,3 +1,6 @@
+#[cfg(feature = "y900-test-only")]
+mod y900_probe;
+
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
@@ -787,6 +790,8 @@ impl Tty {
         let input_backend = LibinputInputBackend::new(libinput.clone());
         event_loop
             .insert_source(input_backend, |mut event, _, state| {
+                #[cfg(feature = "y900-test-only")]
+                y900_probe::on_input(&event, state);
                 state.process_libinput_event(&mut event);
                 state.process_input_event(event);
             })
