@@ -1,8 +1,8 @@
 # Y900 discrete refresh and DPU scaling experiments
 
 Both features are off by default. Keep the packaged session and the user's
-saved VRR preference intact. These experiments require separate, coordinated
-test sessions. Neither has been installed on the tablet.
+saved VRR preference intact. Use separate, coordinated
+[temporary graphical sessions](lab/README.md) for hardware trials.
 
 - `y900-dfps` requests two discrete native timings, 60 Hz at rest and 120 Hz
   during interaction or motion. See [policy and recovery](#experimental-discrete-refresh-policy).

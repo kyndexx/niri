@@ -1,0 +1,29 @@
+output "DSI-1" {
+    mode "3840x2560@120"
+    scale 2.5
+}
+input {
+    touch {
+        map-to-output "DSI-1"
+    }
+}
+layout {
+    background-color "#808080"
+}
+hotkey-overlay {
+    skip-at-startup
+}
+animations {
+    off
+}
+debug {
+    disable-direct-scanout
+    disable-cursor-plane
+    disable-10bit-output
+}
+xwayland-satellite {
+    off
+}
+binds {
+    Mod+Shift+E { quit skip-confirmation=true; }
+}

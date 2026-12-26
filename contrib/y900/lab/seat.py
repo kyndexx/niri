@@ -1,0 +1,238 @@
+#!/usr/bin/env python3
+"""Unprivileged half of a one-shot Y900 graphical display trial."""
+import json
+import os
+from pathlib import Path
+import queue
+import re
+import subprocess
+import sys
+import threading
+import time
+
+BASE = Path("/run/y900-display-niri")
+NIRI = BASE / "niri"
+PARAMS = Path("/sys/module/msm/parameters")
+VT = Path("/sys/class/tty/tty0/active")
+MODES = ("fixed", "touch", "motion", "scale")
+
+
+def require(ok, why):
+    if not ok:
+        raise RuntimeError(why)
+
+
+def log(*parts):
+    print("SCREEN", f"{time.monotonic():.3f}", *parts, flush=True)
+
+
+def read(path):
+    return path.read_text().strip()
+
+
+def health():
+    require(read(PARAMS / "y900_dfps_fault") == "N" and
+            read(PARAMS / "y900_dfps") == "Y", "hardware health changed")
+    return int(read(PARAMS / "y900_dfps_switches"))
+
+
+def output(data, policy):
+    require(set(data) == {"DSI-1"}, "unexpected output")
+    panel = data["DSI-1"]
+    index = panel["current_mode"]
+    require(type(index) is int and 0 <= index < len(panel["modes"]), "inactive mode")
+    mode = panel["modes"][index]
+    require((mode["width"], mode["height"]) == (3840, 2560)
+            and panel["logical"]["scale"] == 2.5, "geometry changed")
+    rate = mode["refresh_rate"]
+    require(rate in (60000, 120000) and not panel["vrr_enabled"], "unexpected timing or VRR")
+    info = panel.get("y900_dfps")
+    if not policy:
+        require(info is None and rate == 120000, "unexpected automatic timing")
+        return 120, False, False
+    require(info is not None and info["fault"] is False and
+            info["manual_millihz"] == 120000, "policy missing, faulted or manual rate changed")
+    return rate // 1000, info["enabled"], info.get("pending", False)
+
+
+def message(*args):
+    require(read(VT) == "tty8", "lost test VT")
+    return subprocess.run([NIRI, "msg", *args], capture_output=True,
+                          check=True, timeout=1.5, text=True).stdout
+
+
+def ipc_path(runtime, pid):
+    matches = list(runtime.glob(f"niri.wayland-*.{pid}.sock"))
+    if not matches:
+        return None
+    sock, = matches
+    match = re.fullmatch(r"niri\.(wayland-\d+)\." + str(pid) + r"\.sock", sock.name)
+    require(match and sock.is_socket() and (runtime / match[1]).is_socket(), "wrong IPC pair")
+    require(Path(f"/proc/{pid}/exe").resolve() == NIRI, "wrong binary")
+    return str(sock), match[1]
+
+
+def ready_state(policy, enabled=False, rate=120):
+    deadline = time.monotonic() + 1.8
+    while True:
+        if policy:
+            health()
+        value = output(json.loads(message("-j", "outputs")), policy)
+        if value == (rate, enabled, False):
+            log("stable", rate, "enabled", enabled)
+            return
+        require(time.monotonic() < deadline, "unsettled compositor")
+        time.sleep(0.06)
+
+
+def card_output(stream, events):
+    for line in stream:
+        event = re.fullmatch(r".*?\bY900_CARD_(READY (?:fixed|motion|touch)|PROMPT|MOTION|TOUCH|EXIT)",
+                             line.strip())
+        if event:
+            events.put((time.monotonic(), event[1]))
+        elif "LabCard.qml:" in line:
+            log("card diagnostic", line.strip()[:200])
+
+
+def run_card(card, events, compositor, mode):
+    policy = mode in ("touch", "motion")
+    expected = mode if policy else "fixed"
+    start = None
+    limit = time.monotonic() + 6
+    baseline = last = health() if policy else 0
+    enabled = idle = restored = False
+    while True:
+        require(read(VT) == "tty8" and compositor.poll() is None, "lost active session")
+        while not events.empty():
+            at, event = events.get_nowait()
+            log("card", event)
+            if event.startswith("READY "):
+                require(start is None and event == "READY " + expected, "card mode mismatch")
+                start = at
+                (Path(os.environ["HOME"]).parent / "visible").touch()
+            elif event == "EXIT":
+                return
+        if card.poll() is not None:
+            raise RuntimeError("card exited")
+        if start is None:
+            require(time.monotonic() < limit, "no graphical frame")
+            time.sleep(0.05)
+            continue
+        elapsed = time.monotonic() - start
+        if elapsed >= 27:
+            log("completed", mode, "driver_delta", last - baseline)
+            return
+        if policy:
+            count = health()
+            if last != count:
+                log("driver_delta", count - baseline, "at", f"{elapsed:.3f}")
+                require(count == last + 1 and count - baseline <= 6, "unexpected switch count")
+                last = count
+            if elapsed >= 4 and not enabled:
+                require((BASE / (Path(os.environ["HOME"]).parent.name + ".ready")).exists(),
+                        "observer not ready")
+                ready_state(True)
+                require(health() == baseline, "changed during control")
+                log("request on")
+                message("output", "DSI-1", "vrr", "on")
+                ready_state(True, True)
+                enabled = True
+            # No compositor IPC while its autonomous idle timer is being checked.
+            elif elapsed >= 10 and not idle:
+                require(count == baseline + 1, "idle transition absent or repeated")
+                ready_state(True, True, 60)
+                idle = True
+            elif elapsed >= 23 and not restored:
+                require(count > baseline and count - baseline <= 4, "unexpected activity")
+                ready_state(True, True, 60 if (count - baseline) % 2 else 120)
+                require(health() == count and card.poll() is None, "activity changed during check")
+                log("request off")
+                message("output", "DSI-1", "vrr", "off")
+                ready_state(True)
+                require(health() == count + (count - baseline) % 2, "restoration count mismatch")
+                restored = True
+        time.sleep(0.05)
+
+
+def trial(mode, folder, qml):
+    policy = mode in ("touch", "motion")
+    if policy:
+        health()
+        require(read(Path("/etc/tb522fu/board")) == "lenovo-tb522fu" and
+                b"lenovo,y900" in Path("/sys/firmware/devicetree/base/compatible").read_bytes().split(b"\0"),
+                "board not accessible")
+    compositor = subprocess.Popen([NIRI, "-c", BASE / "bench.kdl"], stdin=subprocess.DEVNULL)
+    card = None
+    try:
+        deadline = time.monotonic() + 6
+        while True:
+            require(compositor.poll() is None and time.monotonic() < deadline, "niri not ready")
+            pair = ipc_path(folder / "xdg", compositor.pid)
+            if pair:
+                os.environ["NIRI_SOCKET"], os.environ["WAYLAND_DISPLAY"] = pair
+                break
+            time.sleep(0.05)
+        ready_state(policy)
+        args = [qml, "-platform", "wayland", str(BASE / "LabCard.qml")]
+        if policy:
+            args += ["--", "--" + mode]
+        events = queue.SimpleQueue()
+        card = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                text=True, errors="replace", stdin=subprocess.DEVNULL)
+        threading.Thread(target=card_output, args=(card.stdout, events), daemon=True).start()
+        run_card(card, events, compositor, mode)
+    finally:
+        # Keep the scanout alive until the owner has their VT back.
+        (folder / "finished").touch(exist_ok=True)
+        deadline = time.monotonic() + 8
+        while read(VT) == "tty8" and time.monotonic() < deadline:
+            time.sleep(0.05)
+        for child in (card, compositor):
+            if child and child.poll() is None:
+                child.terminate()
+                try:
+                    child.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    child.kill()
+                    child.wait(timeout=2)
+
+
+def launch(mode, folder, qml):
+    # Set a private runtime after pam_systemd has created the separate session.
+    env = {k: v for k, v in os.environ.items() if k in
+           {"XDG_SESSION_ID", "XDG_SESSION_CLASS", "XDG_SESSION_TYPE", "XDG_VTNR",
+            "XDG_SEAT", "USER", "LOGNAME"}}
+    for sub in ("home", "xdg"):
+        (folder / sub).mkdir(mode=0o700)
+    env.update(HOME=str(folder / "home"), XDG_RUNTIME_DIR=str(folder / "xdg"),
+               XDG_SESSION_TYPE="wayland", XDG_SEAT="seat0", XDG_VTNR="8",
+               PATH="/usr/bin:/bin", LANG="C.UTF-8", LIBSEAT_BACKEND="logind",
+               QT_QPA_PLATFORM="wayland", QT_FORCE_STDERR_LOGGING="1",
+               QT_LOGGING_RULES="qml.debug=true", NIRI_DISABLE_SYSTEM_MANAGER_NOTIFY="1",
+               RUST_LOG="info,niri::backend::tty::y900_dfps=debug")
+    if mode in ("touch", "motion"):
+        env["NIRI_Y900_DFPS"] = "1"
+    if mode == "scale":
+        env.update(NIRI_Y900_TEST_ONLY="1920x1280", NIRI_Y900_RENDER_SCRATCH="1")
+    (folder / "waiting").touch()
+    for _ in range(160):
+        if read(VT) == "tty8":
+            os.execve("/usr/bin/dbus-run-session", [
+                "dbus-run-session", "--", "/usr/bin/python3", "-IBS", __file__,
+                "trial", mode, str(folder), qml], env)
+        time.sleep(0.05)
+    raise RuntimeError("VT activation timeout")
+
+
+if __name__ == "__main__":
+    stage, test, path, runner = sys.argv[1:]
+    private = Path(path)
+    require(os.geteuid() != 0 and test in MODES and private.parent == BASE
+            and private.stat().st_uid == os.geteuid(), "invalid lab user or runtime")
+    try:
+        {"launch": launch, "trial": trial}[stage](test, private, runner)
+    except Exception as exc:
+        log("stopped", str(exc)[:180])
+        (private / "finished").touch(exist_ok=True)
+        raise
