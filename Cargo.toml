@@ -144,6 +144,7 @@ pkg-config = "0.3"
 [features]
 y900-test-only = []
 default = ["dbus", "systemd", "xdp-gnome-screencast"]
+y900-dfps = []
 # Enables D-Bus support (serve various freedesktop and GNOME interfaces, accessibility tree, power button handling).
 dbus = ["dep:zbus", "dep:accesskit", "dep:accesskit_unix"]
 # Enables systemd integration (global environment, apps in transient scopes).

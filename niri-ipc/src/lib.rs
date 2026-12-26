@@ -1717,6 +1717,21 @@ pub struct VrrToSet {
     pub on_demand: bool,
 }
 
+/// Discrete Y900 policy state, independent of adaptive sync.
+#[derive(Debug, Serialize, Deserialize, Clone)]
+#[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
+pub struct Y900Dfps {
+    /// Last accepted policy selection. A queued restoration keeps its previous value.
+    pub enabled: bool,
+    /// Last accepted fixed rate to restore on disable.
+    pub manual_millihz: u32,
+    /// Switching stopped. A kernel fault can remain latched even after Off.
+    pub fault: bool,
+    /// A configuration request or the first presentation is outstanding.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pending: bool,
+}
+
 /// Connected output.
 #[derive(Debug, Serialize, Deserialize, Clone)]
 #[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
@@ -1743,6 +1758,9 @@ pub struct Output {
     pub vrr_supported: bool,
     /// Whether variable refresh rate is enabled on the output.
     pub vrr_enabled: bool,
+    /// Present only on a gated Y900 internal display.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub y900_dfps: Option<Y900Dfps>,
     /// Logical output information.
     ///
     /// `None` if the output is not mapped to any logical output (for example, if it is disabled).
@@ -3202,6 +3220,28 @@ mod tests {
             json["hdr_active"] = serde_json::json!(active);
         }
         json
+    }
+
+    #[test]
+    fn y900_dfps_is_optional_and_independent_of_hardware_vrr() {
+        let legacy: Output = serde_json::from_value(output_json(None, None)).unwrap();
+        assert!(legacy.y900_dfps.is_none());
+        let mut json = serde_json::to_value(legacy).unwrap();
+        assert!(json.get("y900_dfps").is_none());
+        json["vrr_supported"] = serde_json::json!(false);
+        json["y900_dfps"] = serde_json::json!({
+            "enabled": true, "manual_millihz": 90000, "fault": true
+        });
+        let out: Output = serde_json::from_value(json.clone()).unwrap();
+        assert!(!out.vrr_supported && !out.vrr_enabled);
+        assert!(!out.y900_dfps.as_ref().unwrap().pending);
+        assert_eq!(
+            serde_json::to_value(out).unwrap()["y900_dfps"],
+            json["y900_dfps"]
+        );
+        json["y900_dfps"]["pending"] = serde_json::json!(true);
+        let out: Output = serde_json::from_value(json).unwrap();
+        assert!(out.y900_dfps.unwrap().pending);
     }
 
     #[test]

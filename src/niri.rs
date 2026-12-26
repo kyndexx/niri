@@ -1314,6 +1314,10 @@ impl State {
         self.ipc_refresh_casts();
 
         self.niri.refresh_window_rules();
+        #[cfg(feature = "y900-dfps")]
+        if let Some(tty) = self.backend.tty_checked() {
+            tty.update_y900_dfps(&mut self.niri);
+        }
         self.refresh_ipc_outputs();
         self.ipc_refresh_layout();
         self.ipc_refresh_keyboard_layout_index();

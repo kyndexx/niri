@@ -111,6 +111,7 @@ impl Winit {
                 is_custom_mode: true,
                 vrr_supported: false,
                 vrr_enabled: false,
+                y900_dfps: None,
                 logical: Some(logical_output(&output)),
                 max_bpc: None,
                 hdr_supported: None,

@@ -1,3 +1,5 @@
+#[cfg(feature = "y900-dfps")]
+mod y900_dfps;
 #[cfg(feature = "y900-test-only")]
 mod y900_probe;
 
@@ -210,6 +212,8 @@ fn scanout_formats(
 }
 
 pub struct Tty {
+    #[cfg(feature = "y900-dfps")]
+    dfps: Option<y900_dfps::Driver>,
     config: Rc<RefCell<Config>>,
     session: LibSeatSession,
     udev_dispatcher: Dispatcher<'static, UdevBackend, State>,
@@ -568,9 +572,13 @@ impl OutputDevice {
 struct TtyOutputState {
     node: DrmNode,
     crtc: crtc::Handle,
+    #[cfg(feature = "y900-dfps")]
+    discrete_refresh: bool,
 }
 
 struct Surface {
+    #[cfg(feature = "y900-dfps")]
+    dfps: Option<y900_dfps::Panel>,
     name: OutputName,
     compositor: GbmDrmCompositor,
     connector: connector::Handle,
@@ -790,6 +798,8 @@ impl Tty {
         let input_backend = LibinputInputBackend::new(libinput.clone());
         event_loop
             .insert_source(input_backend, |mut event, _, state| {
+                #[cfg(feature = "y900-dfps")]
+                y900_dfps::on_input(&event, state);
                 #[cfg(feature = "y900-test-only")]
                 y900_probe::on_input(&event, state);
                 state.process_libinput_event(&mut event);
@@ -847,6 +857,8 @@ impl Tty {
             devices: HashMap::new(),
             dmabuf_global: None,
             update_output_config_on_resume: false,
+            #[cfg(feature = "y900-dfps")]
+            dfps: y900_dfps::Driver::start(),
             debug_tint: false,
             ipc_outputs: Arc::new(Mutex::new(HashMap::new())),
         })
@@ -948,6 +960,12 @@ impl Tty {
                 self.libinput.suspend();
 
                 for device in self.devices.values_mut() {
+                    #[cfg(feature = "y900-dfps")]
+                    for surface in device.surfaces.values_mut() {
+                        if let Some(panel) = &mut surface.dfps {
+                            panel.interrupt(&mut surface.compositor);
+                        }
+                    }
                     device.drm.pause();
 
                     if let Some(lease_state) = &mut device.drm_lease_state {
@@ -1686,6 +1704,30 @@ impl Tty {
             );
         }
 
+        #[cfg(feature = "y900-dfps")]
+        let mut dfps = if self.dfps.is_some()
+            && connector_name == "DSI-1"
+            && device.drm.is_atomic()
+            && connector.modes().contains(&mode)
+            && is_vrr_capable(&device.drm, connector.handle()) != Some(true)
+        {
+            y900_dfps::Panel::new(&connector, mode)
+        } else {
+            None
+        };
+        #[cfg(feature = "y900-dfps")]
+        let mode = dfps.as_mut().map_or(mode, |panel| {
+            panel.initial(
+                config.is_vrr_always_on(),
+                y900_dfps::inherited_mode(&device.drm, connector.handle(), crtc),
+                niri.output_state.is_empty()
+                    && niri.monitors_active
+                    && !niri.is_locking_or_locked(),
+                self.dfps
+                    .as_ref()
+                    .and_then(|driver| driver.failure(node, &connector)),
+            )
+        });
         debug!("picking mode: {mode:?}");
 
         let mut orientation = None;
@@ -1724,11 +1766,16 @@ impl Tty {
             warn!("output {connector_name}: HDR requires BT2020_RGB, HDR metadata and a PQ sink");
         }
 
-        // Try to enable VRR if requested.
+        // Once the panel has opted into discrete refresh, neither the initial
+        // config nor a fullscreen rule may also turn on CRTC VRR_ENABLED.
+        #[cfg(feature = "y900-dfps")]
+        let discrete = dfps.is_some();
+        #[cfg(not(feature = "y900-dfps"))]
+        let discrete = false;
         match surface.vrr_supported(connector.handle()) {
             Ok(VrrSupport::Supported | VrrSupport::RequiresModeset) => {
                 // Even if on-demand, we still disable it until later checks.
-                let vrr = config.is_vrr_always_on();
+                let vrr = config.is_vrr_always_on() && !discrete;
                 let word = if vrr { "enabling" } else { "disabling" };
 
                 if let Err(err) = surface.use_vrr(vrr) {
@@ -1736,7 +1783,7 @@ impl Tty {
                 }
             }
             Ok(VrrSupport::NotSupported) => {
-                if !config.is_vrr_always_off() {
+                if !config.is_vrr_always_off() && !discrete {
                     warn!("cannot enable VRR because connector does not support it");
                 }
 
@@ -1746,6 +1793,9 @@ impl Tty {
             }
             Err(err) => {
                 warn!("error querying for VRR support: {err:?}");
+                if discrete {
+                    let _ = surface.use_vrr(false);
+                }
             }
         }
 
@@ -1771,9 +1821,12 @@ impl Tty {
         output.change_current_state(Some(wl_mode), None, None, None);
         output.set_preferred(wl_mode);
 
-        output
-            .user_data()
-            .insert_if_missing(|| TtyOutputState { node, crtc });
+        output.user_data().insert_if_missing(|| TtyOutputState {
+            node,
+            crtc,
+            #[cfg(feature = "y900-dfps")]
+            discrete_refresh: discrete,
+        });
         output.user_data().insert_if_missing(|| output_name.clone());
         // The HDR caps are published after the compositor is created, once the scanout format
         // is known: advertising HDR to clients while scanning out an 8-bit framebuffer would
@@ -2009,6 +2062,8 @@ impl Tty {
 
         let surface_name_for_backlight = output_name.connector.clone();
         let surface = Surface {
+            #[cfg(feature = "y900-dfps")]
+            dfps,
             name: output_name,
             connector: connector.handle(),
             hdr_supported,
@@ -2095,6 +2150,13 @@ impl Tty {
         };
 
         debug!("disconnecting connector: {:?}", surface.name.connector);
+
+        #[cfg(feature = "y900-dfps")]
+        let mut surface = surface;
+        #[cfg(feature = "y900-dfps")]
+        if let Some(driver) = &mut self.dfps {
+            driver.detach(node, &mut surface);
+        }
 
         let output = niri
             .global_space
@@ -2260,6 +2322,10 @@ impl Tty {
 
         match submitted {
             Ok(Some((mut feedback, target_presentation_time))) => {
+                #[cfg(feature = "y900-dfps")]
+                if let Some(panel) = &mut surface.dfps {
+                    panel.presented();
+                }
                 output_state.redraw_state = slot.after_flip(time, refresh_interval);
                 // TEST_ONLY is not a transition. Publish what actually reached scanout,
                 // without polling DRM or locking the IPC map on ordinary frames.
@@ -2307,6 +2373,10 @@ impl Tty {
             }
             Ok(None) => unreachable!(),
             Err(err) => {
+                #[cfg(feature = "y900-dfps")]
+                if let Some(panel) = &mut surface.dfps {
+                    panel.frame_failed(&mut surface.compositor);
+                }
                 warn!("error marking frame as submitted: {err}");
                 // The queued flip failed after the first one succeeded; neither slot
                 // remains pending. Force a fresh buffer rather than wait for a VBlank.
@@ -2751,10 +2821,26 @@ impl Tty {
 
                     match drm_compositor.queue_frame(data) {
                         Ok(()) => {
+                            #[cfg(feature = "y900-dfps")]
+                            let allow_ahead = if let Some(panel) = &mut surface.dfps {
+                                let eligible = niri.monitors_active
+                                    && !niri.is_locking_or_locked()
+                                    && niri.output_state.len() == 1;
+                                if eligible {
+                                    panel.observe(output, &elements);
+                                }
+                                // Leave one unqueued boundary for a requested switch.
+                                !(eligible && panel.needs_boundary())
+                            } else {
+                                true
+                            };
+                            #[cfg(not(feature = "y900-dfps"))]
+                            let allow_ahead = true;
                             let output_state = niri.output_state.get_mut(output).unwrap();
                             let slot = if ahead {
                                 FrameSlot::Queued
                             } else if surface.render_ahead
+                                && allow_ahead
                                 && !blend_hdr
                                 && !surface.ipc_color_pending
                                 && !output_state.frame_clock.vrr()
@@ -2794,6 +2880,10 @@ impl Tty {
                             return RenderResult::Submitted;
                         }
                         Err(err) => {
+                            #[cfg(feature = "y900-dfps")]
+                            if let Some(panel) = &mut surface.dfps {
+                                panel.frame_failed(drm_compositor);
+                            }
                             warn!("error queueing frame: {err}");
 
                             // This error can happen when we're trying to lock the session while on
@@ -2815,6 +2905,10 @@ impl Tty {
             }
         }
 
+        #[cfg(feature = "y900-dfps")]
+        if let Some(panel) = &mut surface.dfps {
+            panel.frame_skipped(&mut surface.compositor);
+        }
         rv
     }
 
@@ -2969,7 +3063,13 @@ impl Tty {
                 let output_name = device.known_crtc_name(&crtc, connector, disable_monitor_names);
 
                 let surface = device.surfaces.get(&crtc);
-                let current_crtc_mode = surface.map(|surface| surface.compositor.pending_mode());
+                let current_crtc_mode = surface.map(|surface| {
+                    #[cfg(feature = "y900-dfps")]
+                    if surface.dfps.is_some() {
+                        return surface.compositor.current_mode();
+                    }
+                    surface.compositor.pending_mode()
+                });
                 let mut current_mode = None;
                 let mut is_custom_mode = false;
 
@@ -3081,6 +3181,13 @@ impl Tty {
                     is_custom_mode,
                     vrr_supported,
                     vrr_enabled,
+                    #[cfg(feature = "y900-dfps")]
+                    y900_dfps: surface
+                        .and_then(|s| s.dfps.as_ref())
+                        .filter(|_| !is_custom_mode)
+                        .map(y900_dfps::Panel::ipc),
+                    #[cfg(not(feature = "y900-dfps"))]
+                    y900_dfps: None,
                     logical,
                     max_bpc,
                     hdr_supported: surface.map(|s| s.hdr_supported),
@@ -3131,6 +3238,10 @@ impl Tty {
 
         for device in self.devices.values_mut() {
             for surface in device.surfaces.values_mut() {
+                #[cfg(feature = "y900-dfps")]
+                if let Some(panel) = &mut surface.dfps {
+                    panel.interrupt(&mut surface.compositor);
+                }
                 if let Err(err) = surface.compositor.clear() {
                     warn!("error clearing drm surface: {err:?}");
                 }
@@ -3145,6 +3256,9 @@ impl Tty {
     pub fn set_output_on_demand_vrr(&mut self, niri: &mut Niri, output: &Output, enable_vrr: bool) {
         let _span = tracy_client::span!("Tty::set_output_on_demand_vrr");
 
+        let tty_state: &TtyOutputState = output.user_data().get().unwrap();
+        #[cfg(feature = "y900-dfps")]
+        let enable_vrr = enable_vrr && !tty_state.discrete_refresh;
         let output_state = niri.output_state.get_mut(output).unwrap();
         output_state.on_demand_vrr_enabled = enable_vrr;
         if output_state.frame_clock.vrr() == enable_vrr {
@@ -3152,7 +3266,6 @@ impl Tty {
         }
         for (&node, device) in self.devices.iter_mut() {
             for (&crtc, surface) in device.surfaces.iter_mut() {
-                let tty_state: &TtyOutputState = output.user_data().get().unwrap();
                 if tty_state.node == node && tty_state.crtc == crtc {
                     let word = if enable_vrr { "enabling" } else { "disabling" };
                     if let Err(err) = surface.compositor.use_vrr(enable_vrr) {
@@ -3326,11 +3439,31 @@ impl Tty {
                 // new config.
                 surface.failed_color_state = None;
 
+                #[cfg(feature = "y900-dfps")]
+                let mode = if let Some(panel) = &mut surface.dfps {
+                    panel.configure(
+                        &mut surface.compositor,
+                        config.is_vrr_always_on() && connector.modes().contains(&mode),
+                        mode,
+                        niri.output_state.len() == 1
+                            && niri.monitors_active
+                            && !niri.is_locking_or_locked(),
+                    );
+                    // A staged 4K mode only changes timing. Keep the output
+                    // and presentation clock at the last committed mode.
+                    surface.compositor.pending_mode()
+                } else {
+                    mode
+                };
                 let change_mode = surface.compositor.pending_mode() != mode;
 
                 let vrr_enabled = surface.compositor.vrr_enabled();
-                let change_always_vrr = vrr_enabled != config.is_vrr_always_on();
-                let is_on_demand_vrr = config.is_vrr_on_demand();
+                #[cfg(feature = "y900-dfps")]
+                let discrete = surface.dfps.is_some();
+                #[cfg(not(feature = "y900-dfps"))]
+                let discrete = false;
+                let change_always_vrr = vrr_enabled != (config.is_vrr_always_on() && !discrete);
+                let is_on_demand_vrr = config.is_vrr_on_demand() && !discrete;
 
                 if !change_mode && !change_always_vrr && !is_on_demand_vrr {
                     continue;

@@ -687,6 +687,7 @@ fn print_output(output: Output) -> anyhow::Result<()> {
         is_custom_mode,
         vrr_supported,
         vrr_enabled,
+        y900_dfps,
         logical,
         max_bpc,
         hdr_supported,
@@ -740,6 +741,21 @@ fn print_output(output: Output) -> anyhow::Result<()> {
         println!("  Disabled");
     }
 
+    if let Some(policy) = y900_dfps {
+        let status = if policy.fault {
+            "paused after failure"
+        } else if policy.pending {
+            "waiting for commit or presentation"
+        } else if policy.enabled {
+            "enabled"
+        } else {
+            "disabled"
+        };
+        println!(
+            "  Y900 discrete 60/120 Hz: {status} (manual {} mHz)",
+            policy.manual_millihz
+        );
+    }
     if vrr_supported {
         let enabled = if vrr_enabled { "enabled" } else { "disabled" };
         println!("  Variable refresh rate: supported, {enabled}");
