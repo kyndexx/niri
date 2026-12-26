@@ -203,6 +203,15 @@ impl<T: Copy + Eq> Control<T> {
         self.restore.is_some() || (self.switch.enabled && !self.switch.fault)
     }
 
+    // After a pause the first real presentation must precede any switch.
+    // Keep a faulted automatic session on the inherited timing as well:
+    // the latch still prevents a transition or a replay of rejected input.
+    pub(super) fn inherit_on_resume(&self, pair: (T, T)) -> bool {
+        self.restore.is_none()
+            && (self.switch.enabled
+                || (!self.switch.fault && (self.manual == pair.0 || self.manual == pair.1)))
+    }
+
     pub(super) fn frame_failed(&mut self, presented: bool) -> bool {
         if self.switch.fault || (presented && !self.needs_boundary()) {
             return false;
@@ -355,6 +364,27 @@ mod tests {
                 assert_eq!(handoff(true, saved, Some(90), pair), saved);
             }
         }
+    }
+
+    #[test]
+    fn vt_resume_preserves_manual_and_latched_state() {
+        let pair = (60, 120);
+        for manual in [30, 60, 90, 120, 144] {
+            let mut c = Control::new(manual);
+            assert_eq!(c.inherit_on_resume(pair), matches!(manual, 60 | 120));
+            c.switch.enabled = true;
+            assert!(c.inherit_on_resume(pair));
+            let (mut resumed, selected) = c.plan(true, manual, 60, pair, true, || true);
+            assert_eq!((selected, resumed.manual), (60, manual));
+            resumed.fail();
+            assert!(resumed.inherit_on_resume(pair));
+            let (stopped, selected) = resumed.plan(true, manual, 120, pair, true, || panic!());
+            assert_eq!((selected, stopped.manual), (120, manual));
+            assert!(stopped.switch.fault && !stopped.needs_boundary());
+        }
+        let (off, mode) = Control::new(120).plan(false, 120, 60, pair, true, || true);
+        assert_eq!((mode, off.restore), (60, Some(120)));
+        assert!(!off.inherit_on_resume(pair));
     }
 
     #[test]

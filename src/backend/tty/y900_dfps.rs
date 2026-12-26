@@ -200,6 +200,10 @@ impl Panel {
         mode
     }
 
+    pub(super) fn inherit_on_resume(&self) -> bool {
+        self.staged.is_none() && self.control.inherit_on_resume((self.slow, self.fast))
+    }
+
     pub(super) fn configure(
         &mut self,
         compositor: &mut GbmDrmCompositor,

@@ -12,9 +12,9 @@ test sessions. Neither has been installed on the tablet.
 ## Build in a disposable Linux copy
 
 Use neighboring copies of the niri and Smithay `y900/display-probe` trees.
-The tested niri base is `cc1c407a2e` with this series. Smithay `aa45d53`
-includes the guarded atomic transaction, manual mode tickets and scratch
-renderer on top of `9d669a11`. Keep dependency and target caches inside
+The tested niri base is `cc1c407a2e` with this series. Smithay `13994d5`
+includes the guarded atomic transaction, manual mode tickets, VT handoff
+and scratch renderer on top of `9d669a11`. Keep dependency and target caches inside
 the project. Use a complete Linux checkout for each tree.
 From the unmodified niri manifest in that copy, change the two workspace
 dependency sources to their local paths. Leave other features intact.
@@ -141,6 +141,15 @@ another rate was blocked, explicitly disable and re-enable on the unlocked
 panel alone. Unlocking or disconnecting an external output cannot replay
 the blocked modeset.
 
+On VT resume, an opted-in panel can inherit the exact opposite timing from
+an active single-connector DSI-1 route. This preserves the saved fixed
+choice without replaying a stale transient mode on the first frame. It
+requires the pair to be advertised, hardware VRR off and no explicit
+pending modeset or restoration. The first presentation and safety checks
+still precede a new automatic transition. A disabled output, changed
+route or unrecognized timing uses ordinary session recovery. Check VT
+handoff separately from the two live timing transitions.
+
 In `niri msg --json outputs`, read `y900_dfps.enabled` for the accepted setting,
 `manual_millihz` for the fixed setting, `pending` for an unfinished request
 or initial frame, and `fault` for a latched stop. Keep the
@@ -170,5 +179,7 @@ pair from 30, 90 or 144 Hz can cause a normal modeset and visible blink.
 The discrete panel keeps the hardware VRR bit off. An on-demand preference
 alone does not activate the policy. External displays retain their original
 behavior. Use the existing DMS row only with the matching experimental shell
-(`97f146d`) and after panel qualification. At the next approved session
+(`2f092ec`) and after panel qualification. While multiple outputs are
+active, DMS protects the internal rate and switch from changes and keeps
+external controls available. At the next approved session
 start, restore the packaged binary, original settings and environment.

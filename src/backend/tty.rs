@@ -1502,7 +1502,19 @@ impl Tty {
                 // We aren't force-clearing the CRTCs, so we need to make the surfaces read the
                 // updated state after a session resume. This also causes a full damage for the
                 // next redraw.
-                if let Err(err) = surface.compositor.reset_state() {
+                #[cfg(feature = "y900-dfps")]
+                let reset = match (
+                    surface.dfps.as_ref(),
+                    device.drm_scanner.connectors().get(&surface.connector),
+                ) {
+                    (Some(panel), Some(info)) if panel.inherit_on_resume() => {
+                        surface.compositor.y900_reset_state(info)
+                    }
+                    _ => surface.compositor.reset_state(),
+                };
+                #[cfg(not(feature = "y900-dfps"))]
+                let reset = surface.compositor.reset_state();
+                if let Err(err) = reset {
                     warn!("error resetting DrmCompositor state: {err:?}");
                 }
                 surface.compositor.reset_buffers();
