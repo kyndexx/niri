@@ -57,3 +57,23 @@ The Y900 kernel's `dpu_crtc_atomic_check` also changes bandwidth accounting.
 Inspect that behavior before a board test. Do not loop the probe, use it as
 a benchmark, run it in a live user session or assume the real display is
 unaffected by every driver-side check.
+
+## Future manual rendering option
+
+Keep native **3840 × 2560** rendering as the default. Lower rendering resolution
+is opt-in. There is no user switch in this probe build. Seamless refresh work
+takes priority and the two controls must remain independent.
+
+Before exposing the switch, verify a real 1920 × 1280 composition target
+and 2× DPU enlargement to native scanout in an isolated session. Observe the
+assigned planes, source and destination rectangles, orientation, fractional
+desktop scale, cursor, touch mapping, overlays, screen capture and wake after
+a normal screen blank. Compare legibility, delivered frames and whole-system
+power at the same output rate, brightness and workload. An atomic check or
+an offscreen benchmark alone cannot qualify the feature.
+
+Only offer the control on a validated internal-panel path. Keep the current
+logical workspace and refresh preference. Switching off must immediately
+return to native rendering. On allocation or commit failure, an unsupported
+layout or a compositor restart, fall back to native and keep the user's
+saved monitor mode intact. Verify both directions before release.
