@@ -58,13 +58,15 @@ Inspect that behavior before a board test. Do not loop the probe, use it as
 a benchmark, run it in a live user session or assume the real display is
 unaffected by every driver-side check.
 
-## Future manual rendering option
+## Planned Y900 display controls
 
 Keep native **3840 × 2560** rendering as the default. Lower rendering resolution
-is opt-in. There is no user switch in this probe build. Seamless refresh work
-takes priority and the two controls must remain independent.
+is opt-in. After validating the path, reuse the desktop-resolution row as
+a rendering-resolution selector with two options, native and 1920 × 1280.
+Keep the separate workspace scale row intact. Do not add a second toggle.
+Seamless refresh work takes priority.
 
-Before exposing the switch, verify a real 1920 × 1280 composition target
+Before exposing the selector, verify a real 1920 × 1280 composition target
 and 2× DPU enlargement to native scanout in an isolated session. Observe the
 assigned planes, source and destination rectangles, orientation, fractional
 desktop scale, cursor, touch mapping, overlays, screen capture and wake after
@@ -73,7 +75,16 @@ power at the same output rate, brightness and workload. An atomic check or
 an offscreen benchmark alone cannot qualify the feature.
 
 Only offer the control on a validated internal-panel path. Keep the current
-logical workspace and refresh preference. Switching off must immediately
-return to native rendering. On allocation or commit failure, an unsupported
+logical workspace and refresh preference. Choosing native must immediately
+restore 3840 × 2560 rendering. On allocation or commit failure, an unsupported
 layout or a compositor restart, fall back to native and keep the user's
 saved monitor mode intact. Verify both directions before release.
+
+On this internal panel only, the future refresh policy will reuse the existing
+variable-refresh control. On means a discrete 60 Hz idle mode and 120 Hz during
+touch, scrolling or sustained motion. Off restores the most recent manual
+fixed rate, which may be neither 60 nor 120. Persist manual choices separately
+from transient mode notifications. Never treat a temporary rate as a manual
+choice, including during restart or recovery. Preserve external-display VRR
+semantics. The policy is gated on validated seamless switching and must be
+identified as discrete mode changes in the UI. No policy runs in this probe.
