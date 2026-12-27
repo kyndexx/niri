@@ -18,6 +18,9 @@ use crate::utils::with_toplevel_role;
 const KEY: &str = "NIRI_Y900_HALF_LAB";
 const REQUEST: &str = "1920x1280";
 const LIMIT: Duration = Duration::from_millis(500);
+// The kernel predicts the first active scanline from the current line.
+// Bound the possible lead by one blanking interval of this exact mode.
+const BLANK: Duration = Duration::from_nanos((2860 - 2560) * 4180 * 1_000_000 / 1_434_576);
 
 pub(crate) fn requested() -> bool {
     std::env::var_os(KEY).is_some()
@@ -229,8 +232,9 @@ fn valid_completion(
     half: Option<u32>,
     seq: u32,
 ) -> bool {
-    at >= queued
-        && at <= now
+    now >= queued
+        && at >= queued
+        && at <= now.saturating_add(BLANK)
         && now.saturating_sub(queued) < LIMIT
         && half.is_none_or(|previous| (1..=60).contains(&seq.wrapping_sub(previous)))
 }
@@ -577,6 +581,14 @@ mod tests {
         let q = Duration::from_secs(1);
         let at = q + Duration::from_millis(10);
         assert!(valid_completion(q, at, at, None, 42));
+        assert!(valid_completion(q, at + BLANK, at, None, 42));
+        assert!(!valid_completion(
+            q,
+            at + BLANK + Duration::from_nanos(1),
+            at,
+            None,
+            42
+        ));
         assert!(valid_completion(q, at, at, Some(42), 43));
         assert!(valid_completion(q, at, at, Some(u32::MAX), 0));
         assert!(!valid_completion(q, at, at, Some(42), 42));

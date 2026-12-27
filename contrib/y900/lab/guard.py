@@ -277,13 +277,14 @@ def start_user(folder, user, mode, sid):
     return lab, leader
 
 
-def start_observer(panel):
+def start_observer(panel, mode):
     card = panel.name.split("-")[0]
     require(re.fullmatch(r"card[0-9]+", card), "invalid DRM device")
     with (Path("/dev/dri") / card).open("rb", buffering=0) as handle:
         fd = handle.fileno()
         observer = subprocess.Popen(["/usr/bin/python3", "-IBS", BASE / "watch_dfps.py",
-                                     "--fd", str(fd), "--seconds", "40"],
+                                     "--fd", str(fd), "--seconds", "40",
+                                     *(["--fixed-control"] if mode == "fixed" else [])],
                                     pass_fds=(fd,), stdout=subprocess.PIPE, text=True)
     try:
         require(select.select([observer.stdout], [], [], 1.6)[0] and
@@ -326,9 +327,13 @@ def finish_observer(observer, mode):
     dest = BASE / (mode + ".json")
     dest.write_text(json.dumps(result) + "\n")
     log("observed", result.get("events"), "changes", result.get("driver_delta"),
-        "agree", result["cadence_and_driver_agree"])
+        "agree", result.get("fixed_120", result["cadence_and_driver_agree"]))
     require(observer.returncode == 0, "observer rejected sample")
-    verify_cadence(result)
+    if mode == "fixed":
+        require(result.get("fixed_120") is True and result["driver_delta"] is None,
+                "unverified original timing")
+    else:
+        verify_cadence(result)
 
 
 def supervise(sid, user, owner, mode, panel, folder):
@@ -383,8 +388,8 @@ def run_supervised(sid, user, owner, mode, panel, folder, stack):
             require(time.monotonic() < limit, "hard deadline")
             visible = (folder / "visible").exists()
             require(visible or time.monotonic() < visible_by, "test card absent")
-            if mode in ("touch", "motion") and not observer and visible:
-                observer = start_observer(panel)
+            if mode in ("fixed", "touch", "motion") and not observer and visible:
+                observer = start_observer(panel, mode)
                 ok.touch(exist_ok=False)
             if observer and observer.poll() is not None:
                 raise RuntimeError("observer exited early")
