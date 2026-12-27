@@ -69,6 +69,18 @@ class Checks(unittest.TestCase):
     identity = ("1", "tester", "101", "2", "102")
     folder = Path("private-fixture")
 
+    def test_logind_lag_never_relaxes_the_identity_check(self):
+        fields = dict(Name="tester", VTNr="8", Seat="seat0", Remote="no", Service="login",
+                      Class="user", Type="wayland", Active="no", Leader="102")
+        for leader in ("102", "103"):
+            with patch.object(guard, "session", side_effect=[
+                    fields, dict(fields, Active="yes", Leader=leader)]), patch.object(guard.time, "sleep"):
+                if leader == "102":
+                    guard.verify_lab("2", "tester", "102", True)
+                else:
+                    with self.assertRaisesRegex(RuntimeError, "identity"):
+                        guard.verify_lab("2", "tester", "102", True)
+
     def test_recovery_keeps_an_unrelated_vt_and_changed_owner(self):
         for vt in ("tty2", "tty8"):
             with patch.object(guard, "active", return_value=vt), \
@@ -147,7 +159,7 @@ class Checks(unittest.TestCase):
             self.vt = "tty8"
 
         for name in ("run", "back", "start_user", "arm", "ensure_armed", "verify_lab",
-                     "require_owner", "check_console", "active", "start_observer",
+                     "require_owner", "check_console", "check_panel", "active", "start_observer",
                      "finish_observer", "watch_rescue", "log"):
             self.stub[name] = stack.enter_context(patch.object(guard, name))
         self.stub["run"].side_effect = activate
@@ -325,6 +337,7 @@ class Checks(unittest.TestCase):
     def test_fixed_control_never_attempts_a_change(self):
         self.simulate(mode="fixed", toggle=False)
         self.assertFalse(self.commands)
+        self.assertEqual([args for _, args in self.states], [(False,)])
 
     def test_missing_or_uncorrelated_boost_never_counts_as_success(self):
         for options in (dict(transitions=(7,)), dict(stimulus=False),

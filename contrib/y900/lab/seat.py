@@ -135,6 +135,8 @@ def run_card(card, events, compositor, mode):
             if policy:
                 require(restored and health() == baseline + 4, "missing restoration")
                 ready_state(True)
+            else:
+                ready_state(False)
             log("completed", mode, "driver_delta", last - baseline)
             return True
         if policy:

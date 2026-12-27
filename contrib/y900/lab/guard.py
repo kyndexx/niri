@@ -79,11 +79,19 @@ def seat_sessions():
 
 
 def verify_lab(sid, user, leader, foreground):
-    fields = session(sid)
     expected = dict(Seat="seat0", VTNr="8", Name=user, Type="wayland", Remote="no",
-                    Class="user", Service="login", Leader=leader,
-                    Active="yes" if foreground else "no")
-    require(expected.items() <= fields.items(), "trial identity or activity changed")
+                    Class="user", Service="login", Leader=leader)
+
+    def synchronized():
+        fields = session(sid)
+        require(expected.items() <= fields.items(), "trial identity changed")
+        return fields.get("Active") == ("yes" if foreground else "no")
+
+    if foreground:
+        # The kernel may report tty8 before logind updates Active.
+        wait_for(synchronized, 1.5, "trial activity did not settle")
+    else:
+        require(synchronized(), "trial already active")
 
 
 def check_source(sid, user, lab, leader):
@@ -193,6 +201,20 @@ def ensure_bundle():
                      else stat.S_ISDIR(info.st_mode)), "unsafe trial file")
 
 
+def check_panel(panel):
+    enabled = [p.parent for p in Path("/sys/class/drm").glob("card*-*/enabled")
+               if p.read_text().strip() == "enabled"]
+    require(enabled == [panel] and (panel / "dpms").read_text().strip() == "On",
+            "require the internal panel alone")
+    card = panel.name.split("-")[0].removeprefix("card")
+    snapshot = (Path("/sys/kernel/debug/dri") / card / "state").read_text()
+    modes = [line.split('": ')[-1] for line in snapshot.splitlines()
+             if 'mode: "' in line and '": 0 ' not in line]
+    require(len(modes) == 1 and re.fullmatch(
+        r"120 1434576 3840 4000 4052 4180 2560 2586 2588 2860 0x4[08] 0x0", modes[0]),
+        "require fixed native 120 Hz")
+
+
 def preflight(user, mode):
     import pwd
 
@@ -218,8 +240,7 @@ def preflight(user, mode):
         require(subprocess.run(["fuser", "-s", "/dev/tty8"], timeout=2).returncode == 1,
                 "tty8 has a user")
     panel, = Path("/sys/class/drm").glob("card*-DSI-1")
-    require((panel / "dpms").read_text().strip() == "On" and
-            (panel / "enabled").read_text().strip() == "enabled", "panel not on")
+    check_panel(panel)
     require(int(Path("/sys/class/power_supply/qcom-battmgr-bat/capacity").read_text()) >= 40,
             "low battery")
     if mode == "fixed":
@@ -330,6 +351,7 @@ def run_supervised(sid, user, owner, mode, panel, folder, stack):
         check_rescue = watch_rescue(stack)
         require(require_owner(sid, user) == owner and active() == "tty1",
                 "unexpected seat before activation")
+        check_panel(panel)
         check_rescue()
         if mode == "rehearse":
             release.touch(exist_ok=False)
@@ -370,6 +392,7 @@ def run_supervised(sid, user, owner, mode, panel, folder, stack):
         check_rescue()
         require((folder / "success").exists() and active() == "tty8",
                 "trial stopped before completion")
+        check_panel(panel)
     finally:
         try:
             # Seal the sample before the VT handoff. Never make recovery
