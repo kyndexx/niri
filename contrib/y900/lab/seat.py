@@ -176,6 +176,7 @@ def run_scale(card, events, compositor, mode, signals, folder):
     stages = (["PROBE", "TESTED"] if mode == "scale" else
               ["READY", "QUEUED", "PRESENTED", "RESTORING", "RESTORED"])
     sent = False
+    preparing = False
     start = time.monotonic()
     deadline = start + 6
     while True:
@@ -193,7 +194,12 @@ def run_scale(card, events, compositor, mode, signals, folder):
             ready_state(False)
             return True
         if not sent and stages[0] in ("TESTED", "QUEUED") and time.monotonic() >= start + 4:
-            require((BASE / (folder.name + ".ready")).exists(), "no native route snapshot")
+            if not preparing:
+                (folder / "preparing").touch(exist_ok=False)
+                preparing = True
+            if not (BASE / (folder.name + ".ready")).exists():
+                time.sleep(0.01)
+                continue
             with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as sock:
                 sock.settimeout(0.2)
                 path = "xdg/y900-test-once" if mode == "scale" else "xdg/y900-half-once"

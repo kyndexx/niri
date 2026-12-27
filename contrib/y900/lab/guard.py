@@ -402,13 +402,15 @@ def snapshot(panel, half):
 
 
 def verify_route(native, observed, half):
-    require(native[0] == observed[0] and (native[1] != observed[1]) == half,
-            "unexpected primary or framebuffer")
+    require(native[0] == observed[0], "primary changed")
+    require((native[1] != observed[1]) == half, "unexpected framebuffer")
 
 
 def run_supervised(sid, user, owner, mode, panel, folder, stack):
     observer = None
     native = None
+    startup = settled = None
+    verify_after = None
     presented = False
     if mode in ("half", "scale"):
         baseline = scale_health()
@@ -474,9 +476,20 @@ def run_supervised(sid, user, owner, mode, panel, folder, stack):
             if observer and observer.poll() is not None:
                 raise RuntimeError("observer exited early")
             if mode in ("half", "scale") and visible and native is None:
-                native = snapshot(panel, False)
-                require(scale_health() == baseline, "premature scaling request")
-                ok.touch(exist_ok=False)
+                # QML READY only promises submission. Initial configure,
+                # focus and buffer turnover may still be in progress.
+                if startup is None:
+                    startup = snapshot(panel, False)
+                if (folder / "preparing").exists():
+                    if settled is None:
+                        settled = snapshot(panel, False)
+                        verify_after = time.monotonic() + 0.12
+                    elif time.monotonic() >= verify_after:
+                        native = snapshot(panel, False)
+                        verify_route(settled, native, False)
+                        log("startup buffer changed", startup != native)
+                        require(scale_health() == baseline, "premature scaling request")
+                        ok.touch(exist_ok=False)
             if mode == "half" and not presented and (folder / "presented").exists():
                 verify_route(native, snapshot(panel, True), True)
                 require(not (folder / "restoring").exists(), "missed half observation")

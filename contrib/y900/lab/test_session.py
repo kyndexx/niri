@@ -326,7 +326,8 @@ class Checks(unittest.TestCase):
             with patch.object(seat, "read", return_value="tty8"), patch.object(seat, "log"), \
                     patch.object(seat, "ready_state"), patch.object(Path, "touch"), \
                     patch.object(Path, "exists", return_value=ready), \
-                    patch.object(seat.time, "monotonic", side_effect=[0, 4, 4, 4, 4.1]), \
+                    patch.object(seat.time, "monotonic", side_effect=[0, 4, 4, 4, 4.1] if ready
+                                 else [0, 4, 4, 7]), \
                     patch.object(seat.socket, "AF_UNIX", 1, create=True), \
                     patch.object(seat.time, "sleep"), patch.object(seat.socket, "socket") as sock:
                 sock.return_value.__enter__.return_value.sendto.side_effect = send
