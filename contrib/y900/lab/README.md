@@ -80,7 +80,10 @@ continuity and automatic return before moving to a separate driver trial.
   at 23 seconds only while healthy. Inspect the manual setting, both
   directions and the return to fixed 120 Hz. Compare the observer segments
   with compositor logs and the operator's view of the panel. An observer
-  pass alone cannot establish the direction sequence or visible continuity.
+  pass requires four changes in the order 120 → 60 → 120 → 60 → 120,
+  at least eight intervals per segment, a fixed-rate tail and no anomalies.
+  The launcher checks that the boost follows the tap or animation. An
+  operator still needs to check for visible flashes and seam artifacts.
 - `scale` requires the separate scaling profile. The deliberate probe chord
   is documented in the [probe instructions](../README.md#experimental-run-boundary).
   No automatic change of resolution or real scaled scanout occurs here.
@@ -113,3 +116,14 @@ reboot. Keep only anonymized timings and remove the temporary lab files.
 
 Run `python3 -IB test_session.py` for the host checks. These use synthetic
 events, no user session and no display hardware.
+
+On 2026-12-27 an isolated x86_64 VM with systemd 263 exercised real PAM
+and VT switching with a mock owner, mock card and no board checks. Rehearsal
+stayed on VT1. The normal return took 1.112 s from activation. Killing the
+supervisor returned in 0.162 s, stopping it returned in 47.974 s, and
+killing the rescue also caused the supervisor to return and fail the run.
+All units were collected. After a forced exit inspect the trial's own
+private directory and markers, and remove them only after checking the
+owner and process exit. The PAM process may log under its session scope.
+Filter messages by the start time of this run as well as the service name.
+These VM checks do not validate the panel, GPU or the tablet's seat.

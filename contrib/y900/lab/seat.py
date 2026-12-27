@@ -102,6 +102,7 @@ def run_card(card, events, compositor, mode):
     limit = time.monotonic() + 6
     baseline = last = health() if policy else 0
     enabled = idle = restored = False
+    prompt = stimulus = raised = None
     while True:
         require(read(VT) == "tty8" and compositor.poll() is None, "lost active session")
         while not events.empty():
@@ -113,6 +114,16 @@ def run_card(card, events, compositor, mode):
                 (Path(os.environ["HOME"]).parent / "visible").touch()
             elif event == "EXIT":
                 return
+            elif policy:
+                require(idle and start is not None and at >= start + 11,
+                        "interaction before the idle control")
+                if mode == "touch" and event == "PROMPT" and prompt is None:
+                    prompt = at
+                elif ((mode == "touch" and event == "TOUCH" and prompt is not None and at >= prompt)
+                      or (mode == "motion" and event == "MOTION")) and stimulus is None:
+                    stimulus = at
+                else:
+                    raise RuntimeError("unexpected interaction")
         if card.poll() is not None:
             raise RuntimeError("card exited")
         if start is None:
@@ -121,13 +132,28 @@ def run_card(card, events, compositor, mode):
             continue
         elapsed = time.monotonic() - start
         if elapsed >= 27:
+            if policy:
+                require(restored and health() == baseline + 4, "missing restoration")
+                ready_state(True)
             log("completed", mode, "driver_delta", last - baseline)
             return True
         if policy:
             count = health()
             if last != count:
                 log("driver_delta", count - baseline, "at", f"{elapsed:.3f}")
-                require(count == last + 1 and count - baseline <= 6, "unexpected switch count")
+                delta = count - baseline
+                require(count == last + 1 and 1 <= delta <= 4, "unexpected switch count")
+                if delta == 2:
+                    # Touch-down can precede the card's tap (finger release).
+                    require(idle and elapsed >= 11, "unexpected early boost")
+                    raised = time.monotonic()
+                elif delta == 3:
+                    require(stimulus is not None and raised is not None and
+                            abs(stimulus - raised) < 1.5 and
+                            time.monotonic() - raised >= (5 if mode == "motion" else 2.5),
+                            "boost did not follow or cover the stimulus")
+                elif delta == 4:
+                    require(restored, "unexpected extra boost")
                 last = count
             if elapsed >= 4 and not enabled:
                 require((BASE / (Path(os.environ["HOME"]).parent.name + ".ready")).exists(),
@@ -144,13 +170,13 @@ def run_card(card, events, compositor, mode):
                 ready_state(True, True, 60)
                 idle = True
             elif elapsed >= 23 and not restored:
-                require(count > baseline and count - baseline <= 4, "unexpected activity")
-                ready_state(True, True, 60 if (count - baseline) % 2 else 120)
+                require(count == baseline + 3 and stimulus is not None, "missing activity cycle")
+                ready_state(True, True, 60)
                 require(health() == count and card.poll() is None, "activity changed during check")
                 log("request off")
                 message("output", "DSI-1", "vrr", "off")
                 ready_state(True)
-                require(health() == count + (count - baseline) % 2, "restoration count mismatch")
+                require(health() == count + 1, "restoration count mismatch")
                 restored = True
         time.sleep(0.05)
 

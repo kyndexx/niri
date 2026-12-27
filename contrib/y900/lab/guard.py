@@ -148,6 +148,8 @@ def rescue(mode, name, parent, *identity):
     finally:
         os.close(fd)
         marker.unlink(missing_ok=True)
+        for suffix in (".release", ".ready"):
+            (BASE / (name + suffix)).unlink(missing_ok=True)
 
 
 def arm(mode, folder, identity):
@@ -273,6 +275,23 @@ def start_observer(panel):
     return observer
 
 
+def verify_cadence(result):
+    require(result.get("cadence_and_driver_agree") is True and not result.get("error")
+            and result.get("driver_delta") == 4 and result.get("anomalies") == []
+            and result.get("missing") == result.get("unclassified") == 0,
+            "unverified driver changes or inconsistent cadence")
+    rates = [120, 60, 120, 60, 120]
+    segments = result["segments"]
+    require([s["hz"] for s in segments] == rates and
+            all(s["intervals"] >= 8 for s in segments)
+            and [(c["from_hz"], c["to_hz"]) for c in result["changes"]]
+            == list(zip(rates, rates[1:])), "wrong transition sequence")
+    # READY must precede the first request at t=4. The card ends at t=27.
+    require(result["elapsed_ms"] >= 22000 and result["crtc_span_ms"] >= 22000
+            and segments[-1]["end_ms"] - segments[-1]["start_ms"] >= 1000,
+            "incomplete observation or missing fixed-rate tail")
+
+
 def finish_observer(observer, mode):
     observer.terminate()
     try:
@@ -287,6 +306,8 @@ def finish_observer(observer, mode):
     dest.write_text(json.dumps(result) + "\n")
     log("observed", result.get("events"), "changes", result.get("driver_delta"),
         "agree", result["cadence_and_driver_agree"])
+    require(observer.returncode == 0, "observer rejected sample")
+    verify_cadence(result)
 
 
 def supervise(sid, user, owner, mode, panel, folder):

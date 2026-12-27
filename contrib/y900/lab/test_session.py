@@ -268,18 +268,31 @@ class Checks(unittest.TestCase):
                 self.assertEqual("NIRI_Y900_DFPS" in env, mode in ("touch", "motion"))
                 self.assertEqual("NIRI_Y900_TEST_ONLY" in env, mode == "scale")
 
-    def simulate(self, *, mode="touch", fault=False, observation=True, toggle=True):
+    def simulate(self, *, mode="touch", fault=False, observation=True, toggle=True,
+                 stimulus=True, transitions=None):
         clock = [0]
         events = seat.queue.SimpleQueue()
         events.put((0, "READY " + mode))
         requests = []
         waits = []
         fake = Mock(poll=lambda: None)
+        if transitions is None:
+            transitions = (7, 12.1, 18.1) if mode == "motion" else (7, 13, 16.2)
+
+        def advance(seconds):
+            old = clock[0]
+            clock[0] += seconds
+            if stimulus and mode == "touch" and old < 12 <= clock[0]:
+                events.put((12, "PROMPT"))
+            if stimulus and mode == "touch" and old < 13.2 <= clock[0]:
+                events.put((13.2, "TOUCH"))
+            if stimulus and mode == "motion" and old < 12 <= clock[0]:
+                events.put((12, "MOTION"))
 
         def driver():
             if fault and clock[0] > 8:
                 raise RuntimeError("fault")
-            return (sum(clock[0] >= t for t in (7, 13, 16.2)) +
+            return (sum(clock[0] >= t for t in transitions) +
                     int(any(c == "off" for t, c in requests))) if toggle else 0
 
         def ipc(*args):
@@ -297,7 +310,7 @@ class Checks(unittest.TestCase):
                 patch.object(Path, "touch"), patch.object(Path, "exists", return_value=observation), \
                 patch.object(seat.os, "environ", {"HOME": "/temporary/home"}), \
                 patch.object(seat.time, "monotonic", side_effect=lambda: clock[0]), \
-                patch.object(seat.time, "sleep", side_effect=lambda t: clock.__setitem__(0, clock[0] + t)), \
+                patch.object(seat.time, "sleep", side_effect=advance), \
                 patch.object(seat, "log"):
             seat.run_card(fake, events, fake, mode)
 
@@ -312,6 +325,27 @@ class Checks(unittest.TestCase):
     def test_fixed_control_never_attempts_a_change(self):
         self.simulate(mode="fixed", toggle=False)
         self.assertFalse(self.commands)
+
+    def test_missing_or_uncorrelated_boost_never_counts_as_success(self):
+        for options in (dict(transitions=(7,)), dict(stimulus=False),
+                        dict(transitions=(7, 9, 12)), dict(transitions=(7, 13, 13.8)),
+                        dict(mode="motion", transitions=(7, 12.1, 15.1))):
+            with self.subTest(options=options), self.assertRaises(RuntimeError):
+                self.simulate(**options)
+            self.assertNotIn("off", [c for _, c in self.commands])
+
+    def test_observer_needs_the_complete_direction_sequence_and_restored_tail(self):
+        rates = [120, 60, 120, 60, 120]
+        segments = [dict(hz=r, intervals=120, start_ms=0, end_ms=2000) for r in rates]
+        good = dict(cadence_and_driver_agree=True, driver_delta=4, anomalies=[], missing=0,
+                    unclassified=0, segments=segments, elapsed_ms=26000, crtc_span_ms=26000,
+                    changes=[dict(from_hz=a, to_hz=b) for a, b in zip(rates, rates[1:])])
+        guard.verify_cadence(good)
+        for change in (dict(driver_delta=0), dict(elapsed_ms=7000), dict(segments=segments[:3]),
+                       dict(changes=good["changes"][::-1]), dict(cadence_and_driver_agree=False),
+                       dict(segments=segments[:-1] + [dict(segments[-1], end_ms=200)])):
+            with self.assertRaises(RuntimeError):
+                guard.verify_cadence(good | change)
 
     def test_fault_does_not_trigger_an_off_modeset(self):
         with self.assertRaisesRegex(RuntimeError, "fault"):
