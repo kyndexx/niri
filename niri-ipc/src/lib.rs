@@ -1522,6 +1522,11 @@ pub enum ColumnDisplay {
 #[cfg_attr(feature = "clap", command(subcommand_help_heading = "Actions"))]
 #[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
 pub enum OutputAction {
+    /// Change only the current session's Y900 compositor target, without a modeset.
+    RenderResolution {
+        /// Desktop rendering size (1920x1280 or 3840x2560), without a refresh rate.
+        size: ConfiguredMode,
+    },
     /// Turn off the output.
     Off,
     /// Turn on the output.
@@ -1732,6 +1737,20 @@ pub struct Y900Dfps {
     pub pending: bool,
 }
 
+/// Session-only Y900 rendering state, independent of output scale and scanout mode.
+#[derive(Debug, Default, Serialize, Deserialize, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
+pub struct Y900Render {
+    /// Last presented primary was a hardware-upscaled half-size buffer.
+    pub half: bool,
+    /// A preparation or transition has not yet been presented.
+    pub pending: bool,
+    /// A failure has disabled new half-size requests for this surface.
+    pub fault: bool,
+    /// New half-size requests are permitted.
+    pub available: bool,
+}
+
 /// Connected output.
 #[derive(Debug, Serialize, Deserialize, Clone)]
 #[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
@@ -1761,6 +1780,9 @@ pub struct Output {
     /// Present only on a gated Y900 internal display.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub y900_dfps: Option<Y900Dfps>,
+    /// Available only on an opted-in Y900 with the validated scaling path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub y900_render: Option<Y900Render>,
     /// Logical output information.
     ///
     /// `None` if the output is not mapped to any logical output (for example, if it is disabled).
@@ -2774,6 +2796,14 @@ impl OutputAction {
     /// Validates some required constraints on the modeline and custom mode.
     pub fn validate(&self) -> Result<(), String> {
         match self {
+            OutputAction::RenderResolution { size } => {
+                ensure!(
+                    matches!((size.width, size.height), (1920, 1280) | (3840, 2560))
+                        && size.refresh.is_none(),
+                    "expected 1920x1280 or 3840x2560 without a refresh rate"
+                );
+                Ok(())
+            }
             OutputAction::Modeline {
                 hdisplay,
                 hsync_start,
@@ -3220,6 +3250,38 @@ mod tests {
             json["hdr_active"] = serde_json::json!(active);
         }
         json
+    }
+
+    #[test]
+    fn y900_render_status_requires_all_flags_and_does_not_change_legacy_json() {
+        let legacy: Output = serde_json::from_value(output_json(None, None)).unwrap();
+        assert!(legacy.y900_render.is_none());
+        let mut json = serde_json::to_value(legacy).unwrap();
+        assert!(json.get("y900_render").is_none());
+        json["y900_render"] =
+            serde_json::json!({"half": true, "pending": false, "available": false});
+        assert!(serde_json::from_value::<Output>(json.clone()).is_err());
+        json["y900_render"]["fault"] = false.into();
+        let out: Output = serde_json::from_value(json.clone()).unwrap();
+        assert!(out.y900_render.unwrap().half);
+        assert_eq!(serde_json::to_value(out).unwrap(), json);
+    }
+
+    #[cfg(feature = "clap")]
+    #[test]
+    fn y900_render_resolution_cli_only_accepts_native_or_half_without_timing() {
+        use clap::Parser;
+        for (size, valid) in [
+            ("1920x1280", true),
+            ("3840x2560", true),
+            ("1920x1280@120", false),
+            ("3840x1280", false),
+            ("1280x1920", false),
+        ] {
+            let action =
+                OutputAction::try_parse_from(["DSI-1", "render-resolution", size]).unwrap();
+            assert_eq!(action.validate().is_ok(), valid);
+        }
     }
 
     #[test]

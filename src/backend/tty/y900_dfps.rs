@@ -455,6 +455,10 @@ impl Tty {
         let mut redraw = None;
         for (&node, device) in &mut self.devices {
             for (&crtc, surface) in &mut device.surfaces {
+                #[cfg(feature = "y900-render")]
+                if surface.render_busy() {
+                    continue;
+                }
                 let Some(panel) = &mut surface.dfps else {
                     continue;
                 };

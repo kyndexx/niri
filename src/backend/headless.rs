@@ -111,6 +111,7 @@ impl Headless {
                 vrr_supported: false,
                 vrr_enabled: false,
                 y900_dfps: None,
+                y900_render: None,
                 logical: Some(logical_output(&output)),
                 max_bpc: None,
                 hdr_supported: None,

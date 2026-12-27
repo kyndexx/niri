@@ -492,6 +492,19 @@ async fn handle_client(ctx: ClientCtx, stream: Async<'static, UnixStream>) -> an
     }
 }
 
+#[cfg(feature = "y900-render")]
+fn render_compatible(action: &niri_ipc::OutputAction) -> bool {
+    use niri_ipc::{ModeToSet, OutputAction::*};
+    match action {
+        On | Position { .. } | Scale { .. } | Transform { .. } | ColorLut { path: None } => true,
+        Mode {
+            mode: ModeToSet::Specific(m),
+        } => m.width == 3840 && m.height == 2560 && m.refresh == Some(120.),
+        Vrr { vrr } => !vrr.vrr,
+        _ => false,
+    }
+}
+
 async fn process(ctx: &ClientCtx, request: Request) -> Reply {
     let response = match request {
         Request::ReturnError => return Err(String::from("example compositor error")),
@@ -800,12 +813,50 @@ async fn process(ctx: &ClientCtx, request: Request) -> Reply {
         }
         Request::Output { output, action } => {
             action.validate()?;
+            if let niri_ipc::OutputAction::RenderResolution { size } = &action {
+                if output != "DSI-1" {
+                    return Err("render-resolution requires DSI-1".into());
+                }
+                #[cfg(not(feature = "y900-render"))]
+                {
+                    let _ = size;
+                    return Err("Y900 rendering is not enabled in this build".into());
+                }
+                #[cfg(feature = "y900-render")]
+                {
+                    let half = size.width == 1920;
+                    let (tx, rx) = async_channel::bounded(1);
+                    ctx.event_loop.insert_idle(move |state| {
+                        let accepted = state
+                            .backend
+                            .tty_checked()
+                            .is_some_and(|tty| tty.request_y900_render(&mut state.niri, half));
+                        let _ = tx.send_blocking(accepted);
+                    });
+                    if !matches!(rx.recv().await, Ok(true)) {
+                        return Err("Y900 rendering target unavailable".into());
+                    }
+                    return Ok(Response::OutputConfigChanged(OutputConfigChanged::Applied));
+                }
+            }
             if let niri_ipc::OutputAction::ColorLut { path: Some(path) } = &action {
                 crate::color_lut::ColorLut::load(std::path::Path::new(path))
                     .map_err(|err| format!("{err:#}"))?;
             }
 
             let ipc_outputs = ctx.ipc_outputs.lock().unwrap();
+            #[cfg(feature = "y900-render")]
+            if ipc_outputs.values().any(|o| {
+                o.name == "DSI-1"
+                    && o.y900_render.is_some_and(|r| r.pending || r.half)
+                    && OutputName::from_ipc_output(o).matches(&output)
+            }) && !render_compatible(&action)
+            {
+                return Err(
+                    "restore 3840x2560 rendering before changing panel timing, color or power"
+                        .into(),
+                );
+            }
             let found = ipc_outputs
                 .values()
                 .any(|o| OutputName::from_ipc_output(o).matches(&output));

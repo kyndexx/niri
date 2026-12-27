@@ -4,6 +4,8 @@ mod y900_dfps;
 pub(crate) mod y900_half;
 #[cfg(feature = "y900-test-only")]
 mod y900_probe;
+#[cfg(feature = "y900-render")]
+mod y900_render;
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -581,6 +583,8 @@ struct TtyOutputState {
 }
 
 struct Surface {
+    #[cfg(feature = "y900-render")]
+    render_policy: Option<y900_render::Policy>,
     #[cfg(feature = "y900-dfps")]
     dfps: Option<y900_dfps::Panel>,
     name: OutputName,
@@ -1912,6 +1916,15 @@ impl Tty {
             force_8bit,
         );
         let (probes, fallbacks) = scanout_formats(ten_bit, disable_10bit || force_8bit);
+        #[cfg(feature = "y900-render")]
+        let render_supported = discrete && y900_render::supported();
+        #[cfg(feature = "y900-render")]
+        let fallbacks =
+            if render_supported && ten_bit == TenBitMode::Off && !hdr_connector_supported {
+                &SUPPORTED_COLOR_FORMATS[..]
+            } else {
+                fallbacks
+            };
         let formats = || probes.iter().chain(fallbacks).copied();
         debug!(?probes, ?fallbacks, force_8bit, "creating DRM compositor");
 
@@ -2086,6 +2099,9 @@ impl Tty {
 
         let surface_name_for_backlight = output_name.connector.clone();
         let surface = Surface {
+            #[cfg(feature = "y900-render")]
+            render_policy: (render_supported && compositor.format() == Fourcc::Argb8888)
+                .then(y900_render::Policy::default),
             #[cfg(feature = "y900-dfps")]
             dfps,
             name: output_name,
@@ -2361,6 +2377,10 @@ impl Tty {
 
         match submitted {
             Ok(Some((mut feedback, target_presentation_time))) => {
+                #[cfg(feature = "y900-render")]
+                if let Some(render) = &mut surface.render_policy {
+                    render.submitted(&device.drm, &surface.compositor);
+                }
                 #[cfg(feature = "y900-dfps")]
                 if let Some(panel) = &mut surface.dfps {
                     panel.presented();
@@ -2412,6 +2432,10 @@ impl Tty {
             }
             Ok(None) => unreachable!(),
             Err(err) => {
+                #[cfg(feature = "y900-render")]
+                if let Some(render) = &mut surface.render_policy {
+                    render.failed();
+                }
                 #[cfg(feature = "y900-dfps")]
                 if let Some(panel) = &mut surface.dfps {
                     panel.frame_failed(&mut surface.compositor);
@@ -2622,6 +2646,13 @@ impl Tty {
 
             let staging = surface.compositor.pending_color_state() != desired
                 && surface.failed_color_state != Some(desired);
+            #[cfg(feature = "y900-render")]
+            let staging = if staging && surface.render_busy() {
+                surface.render_policy.as_mut().unwrap().restore(true);
+                false
+            } else {
+                staging
+            };
             // Gamma and connector transitions belong to their own atomic flip.
             if ahead && (staging || want_hdr) {
                 return RenderResult::Skipped;
@@ -2829,6 +2860,10 @@ impl Tty {
             None
         };
         set_frame_blend(renderer.as_gles_renderer(), blend, gamma_lut);
+        #[cfg(feature = "y900-render")]
+        if surface.render_busy() {
+            flags = FrameFlags::empty();
+        }
         let drm_compositor = &mut surface.compositor;
         let render_frame_result =
             drm_compositor.render_frame::<_, _>(&mut renderer, &elements, [0.; 4], flags);
@@ -2877,6 +2912,8 @@ impl Tty {
                             };
                             #[cfg(not(feature = "y900-dfps"))]
                             let allow_ahead = true;
+                            #[cfg(feature = "y900-render")]
+                            let allow_ahead = allow_ahead && !surface.render_busy();
                             let output_state = niri.output_state.get_mut(output).unwrap();
                             let slot = if ahead {
                                 FrameSlot::Queued
@@ -2946,6 +2983,10 @@ impl Tty {
             }
         }
 
+        #[cfg(feature = "y900-render")]
+        if let Some(render) = &mut surface.render_policy {
+            render.failed();
+        }
         #[cfg(feature = "y900-dfps")]
         if let Some(panel) = &mut surface.dfps {
             panel.frame_skipped(&mut surface.compositor);
@@ -3231,6 +3272,10 @@ impl Tty {
                         .map(y900_dfps::Panel::ipc),
                     #[cfg(not(feature = "y900-dfps"))]
                     y900_dfps: None,
+                    #[cfg(feature = "y900-render")]
+                    y900_render: surface.and_then(|s| s.render_policy.as_ref().map(|r| r.status)),
+                    #[cfg(not(feature = "y900-render"))]
+                    y900_render: None,
                     logical,
                     max_bpc,
                     hdr_supported: surface.map(|s| s.hdr_supported),
@@ -3438,6 +3483,13 @@ impl Tty {
                     .find(&surface.name)
                     .cloned()
                     .unwrap_or_default();
+                #[cfg(feature = "y900-render")]
+                if surface.render_busy()
+                    && (config.off || config.drm_lease || should_disable(&surface.name.connector))
+                {
+                    surface.render_policy.as_mut().unwrap().restore(true);
+                    continue;
+                }
                 if config.off || should_disable(&surface.name.connector) {
                     to_disconnect.push((node, crtc));
                     continue;
@@ -3490,6 +3542,15 @@ impl Tty {
                 // new config.
                 surface.failed_color_state = None;
 
+                #[cfg(feature = "y900-render")]
+                if surface.render_busy()
+                    && (!config.is_vrr_always_off()
+                        || mode != surface.compositor.current_mode()
+                        || config.color_lut.is_some())
+                {
+                    surface.render_policy.as_mut().unwrap().restore(true);
+                    continue;
+                }
                 #[cfg(feature = "y900-dfps")]
                 let mode = if let Some(panel) = &mut surface.dfps {
                     panel.configure(

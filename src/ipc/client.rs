@@ -688,6 +688,7 @@ fn print_output(output: Output) -> anyhow::Result<()> {
         vrr_supported,
         vrr_enabled,
         y900_dfps,
+        y900_render,
         logical,
         max_bpc,
         hdr_supported,
@@ -741,6 +742,17 @@ fn print_output(output: Output) -> anyhow::Result<()> {
         println!("  Disabled");
     }
 
+    if let Some(render) = y900_render {
+        let size = if render.half {
+            "1920x1280"
+        } else {
+            "3840x2560"
+        };
+        println!(
+            "  Y900 rendering: {size} (pending {}, fault {}, available {})",
+            render.pending, render.fault, render.available
+        );
+    }
     if let Some(policy) = y900_dfps {
         let status = if policy.fault {
             "paused after failure"

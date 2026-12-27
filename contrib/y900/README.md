@@ -1,11 +1,13 @@
 # Y900 discrete refresh and DPU scaling experiments
 
-All three features are off by default. Keep the packaged session and the user's
+All Y900 features are off by default. Keep the packaged session and the user's
 saved VRR preference intact. Use separate, coordinated
 [temporary graphical sessions](lab/README.md) for hardware trials.
 
 - `y900-dfps` requests two discrete native timings, 60 Hz at rest and 120 Hz
   during interaction or motion. See [policy and recovery](#experimental-discrete-refresh-policy).
+- `y900-render` includes `y900-dfps` and adds an independent, session-only
+  [render target](#session-rendering-resolution) for the fixed 120 Hz mode.
 - `y900-test-only` checks a 1920×1280 AR24 framebuffer on the 3840×2560
   primary plane. It never presents that buffer or changes desktop rendering.
 - `y900-half-lab` permits one isolated primary flip and return after a separate
@@ -14,9 +16,9 @@ saved VRR preference intact. Use separate, coordinated
 ## Build in a disposable Linux copy
 
 Use neighboring copies of the niri and Smithay `y900/display-probe` trees.
-The tested niri base is `cc1c407a2e` with this series. Smithay `51b865e`
+The tested niri base is `cc1c407a2e` with this series. Smithay `fd591eb`
 includes the guarded atomic transaction, manual mode tickets, VT handoff
-and scratch renderer on top of `9d669a11`. Keep dependency and target caches inside
+and a primary-only swapchain on top of `9d669a11`. Keep dependency and target caches inside
 the project. Use a complete Linux checkout for each tree.
 From the unmodified niri manifest in that copy, change the two workspace
 dependency sources to their local paths. Leave other features intact.
@@ -38,6 +40,10 @@ LIBGL_ALWAYS_SOFTWARE=1 EGL_PLATFORM=surfaceless cargo test --locked -p niri \
   --lib --features y900-dfps,y900-test-only,y900-half-lab y900 -- --test-threads=1
 cargo test --locked -p niri-ipc --lib
 cargo build --locked -p niri --bin niri --features y900-dfps,y900-test-only,y900-half-lab
+# Separate desktop build, without the test trigger or one-shot lab flip.
+cargo test --locked -p niri-ipc --features clap --lib y900
+cargo test --locked -p niri --features y900-render --lib backend::tty::y900_render
+cargo build --release --locked -p niri --bin niri --features y900-render
 ```
 
 Keep the checked-in lockfile and source URLs unchanged in the maintenance
@@ -102,7 +108,43 @@ The kernel gate addresses bandwidth accounting in `dpu_crtc_atomic_check`.
 Do not loop this probe, run it in a live user session or use it as a power
 benchmark. The scratch variant spends GPU time on one additional frame.
 
-## Planned Y900 display controls
+## Session rendering resolution
+
+Use a matched desktop build with DMS `dbed226` or a compatible later revision.
+Pass `NIRI_Y900_DFPS=1` to the actual niri process at launch. The KDL environment
+section only affects children. Leave all lab variables unset. The session starts
+at native size and never writes a rendering choice to KDL. The internal display
+must be the only active output, unlocked, in SDR at fixed 120 Hz with automatic
+refresh off. The driver must support safe atomic tests and the 2× VIG counter.
+Keep explicit high-depth settings intact. The path needs an AR24 swapchain
+with an explicit modifier and no output LUT.
+
+Read `niri msg -j outputs` before and after each request. On DSI-1,
+`y900_render.available` allows entry. The command acknowledges the request.
+Wait for `pending=false`, `fault=false` and the requested `half` value
+after presentation. The scanout mode stays at 3840 × 2560.
+
+```sh
+niri msg output DSI-1 render-resolution 1920x1280
+niri msg -j outputs
+# Restore native rendering before changing panel timings, colors or power.
+niri msg output DSI-1 render-resolution 3840x2560
+niri msg -j outputs
+```
+
+The compositor first obtains one native composited primary if necessary.
+Direct scanout, hardware cursor, overlays and render-ahead stay off during
+scaling. Each frame uses a full redraw with the existing logical scale and
+transform. Smithay tests the primary before page flip. At the transition
+niri checks the presented framebuffer, source and destination against KMS.
+Locking, blanking, changing VT or enabling another display cancels the
+request. An incompatible configuration reload waits for native restoration.
+The IPC rejects incompatible explicit panel changes while scaling.
+An error latches `fault` and requests native rendering with one bounded
+retry. Check the active primary independently after failure. Recovery
+remains available through the native command. A fresh login starts native.
+
+### Hardware acceptance
 
 Keep native **3840 × 2560** rendering as the default. Lower rendering resolution
 is opt-in. After validating the path, reuse the desktop-resolution row as
@@ -132,9 +174,8 @@ the TB522FU board and device-tree identities, and the read-only kernel parameter
 parameter `y900_dfps_fault` must read `N` at startup and immediately before
 and after every automatic commit. The driver must advance the read-only
 `y900_dfps_switches` counter exactly once for a successful ioctl, and
-leave it unchanged on rejection. Never enable it in a normal desktop
-session or alongside a running scaling probe. These checks gate an
-experiment. Hardware qualification still requires independent timing measurements
+leave it unchanged on rejection. Keep the one-shot scaling probe separate
+from the desktop build. Hardware qualification still requires independent timing measurements
 and observation of the panel, including visible flashes or dropped frames.
 
 On the single active DSI-1 panel, `variable-refresh-rate` enables discrete
@@ -186,8 +227,8 @@ actual scanout. No automatic recovery cycle runs. Entering or leaving the
 pair from 30, 90 or 144 Hz can cause a normal modeset and visible blink.
 The discrete panel keeps the hardware VRR bit off. An on-demand preference
 alone does not activate the policy. External displays retain their original
-behavior. Use the existing DMS row only with the matching experimental shell
-(`2f092ec`) and after panel qualification. While multiple outputs are
+behavior. Use the existing DMS row with the matching shell after panel
+qualification. While multiple outputs are
 active, DMS protects the internal rate and switch from changes and keeps
 external controls available. At the next approved session
 start, restore the packaged binary, original settings and environment.

@@ -1318,6 +1318,8 @@ impl State {
         self.niri.refresh_window_rules();
         #[cfg(feature = "y900-dfps")]
         if let Some(tty) = self.backend.tty_checked() {
+            #[cfg(feature = "y900-render")]
+            tty.update_y900_render(&mut self.niri);
             tty.update_y900_dfps(&mut self.niri);
         }
         self.refresh_ipc_outputs();
@@ -3020,8 +3022,12 @@ impl State {
     }
 
     pub fn apply_transient_output_config(&mut self, name: &str, action: niri_ipc::OutputAction) {
+        if matches!(action, niri_ipc::OutputAction::RenderResolution { .. }) {
+            return;
+        }
         let color_lut_changed = matches!(action, niri_ipc::OutputAction::ColorLut { .. });
         self.modify_output_config(name, move |config| match action {
+            niri_ipc::OutputAction::RenderResolution { .. } => unreachable!(),
             niri_ipc::OutputAction::Off => config.off = true,
             niri_ipc::OutputAction::On => config.off = false,
             niri_ipc::OutputAction::Mode { mode } => {

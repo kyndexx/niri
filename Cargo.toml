@@ -145,6 +145,7 @@ pkg-config = "0.3"
 y900-test-only = []
 default = ["dbus", "systemd", "xdp-gnome-screencast"]
 y900-dfps = []
+y900-render = ["y900-dfps"]
 # Private VT only. Requires an explicit one-shot launcher request.
 y900-half-lab = []
 # Optional fixed-point input fixture for the isolated portrait test only.
