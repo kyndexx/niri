@@ -38,6 +38,7 @@ pub(super) fn on_input(event: &InputEvent<LibinputInputBackend>, state: &mut Sta
     };
     let mods = keyboard.modifier_state();
     if !(mods.ctrl && mods.shift && mods.logo && !mods.alt)
+        || std::env::var_os("NIRI_Y900_PRIVATE_PROBE").is_some()
         || std::env::var("NIRI_Y900_TEST_ONLY").as_deref() != Ok("1920x1280")
     {
         return;
@@ -106,7 +107,7 @@ fn scale_checks() -> anyhow::Result<u64> {
         .context("invalid Y900 scaler validation counter")
 }
 
-fn probe(tty: &mut Tty, niri: &Niri, render: bool) -> anyhow::Result<()> {
+pub(super) fn probe(tty: &mut Tty, niri: &Niri, render: bool) -> anyhow::Result<()> {
     ensure!(tty.is_active(), "session inactive");
     ensure!(safe_kernel(), "missing safe TEST_ONLY bandwidth accounting");
     scale_checks()?;

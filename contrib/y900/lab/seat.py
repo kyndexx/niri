@@ -160,6 +160,9 @@ def run_power(card, events, compositor, folder):
 
 def compositor_events(stream, result):
     for line in stream:
+        if "Y900_TEST_READY" in line:
+            result.put("PROBE")
+            continue
         if "Y900 TEST_ONLY passed for 1920x1280 -> 3840x2560; rendered=true; no flip" in line:
             result.put("TESTED")
         elif "Y900 TEST_ONLY unavailable or failed" in line:
@@ -170,11 +173,11 @@ def compositor_events(stream, result):
 
 def run_scale(card, events, compositor, mode, signals, folder):
     # A successful session start is not evidence of a successful test.
-    stages = (["TESTED"] if mode == "scale" else
+    stages = (["PROBE", "TESTED"] if mode == "scale" else
               ["READY", "QUEUED", "PRESENTED", "RESTORING", "RESTORED"])
     sent = False
     start = time.monotonic()
-    deadline = start + (24 if mode == "scale" else 6)
+    deadline = start + 6
     while True:
         require(card.poll() is None and compositor.poll() is None and events.empty()
                 and read(VT) == "tty8", "scale trial interrupted")
@@ -182,20 +185,21 @@ def run_scale(card, events, compositor, mode, signals, folder):
         while not signals.empty():
             signal = signals.get_nowait()
             require(stages and stages.pop(0) == signal, "unexpected or failed scale event")
-            require(mode == "scale" or signal == "READY" or sent, "unsolicited flip")
+            require(signal in ("READY", "PROBE") or sent, "unsolicited scale operation")
             if signal in ("TESTED", "PRESENTED", "RESTORING", "RESTORED"):
                 (folder / signal.lower()).touch(exist_ok=False)
             log("scale", signal)
         if not stages:
             ready_state(False)
             return True
-        if mode == "half" and not sent and stages[0] == "QUEUED" and time.monotonic() >= start + 4:
+        if not sent and stages[0] in ("TESTED", "QUEUED") and time.monotonic() >= start + 4:
             require((BASE / (folder.name + ".ready")).exists(), "no native route snapshot")
             with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as sock:
                 sock.settimeout(0.2)
-                sock.sendto(b"1920x1280", str(folder / "xdg/y900-half-once"))
+                path = "xdg/y900-test-once" if mode == "scale" else "xdg/y900-half-once"
+                sock.sendto(b"1920x1280", str(folder / path))
             sent = True
-            deadline = time.monotonic() + 0.8
+            deadline = time.monotonic() + (3 if mode == "scale" else 0.8)
         time.sleep(0.005)
 
 
@@ -325,7 +329,7 @@ def trial(mode, folder, qml):
         events = queue.SimpleQueue()
         card = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                 text=True, errors="replace", stdin=subprocess.DEVNULL)
-        if mode == "half":
+        if mode in ("scale", "half"):
             name = folder / "xdg/y900-lab-card.pid"
             with os.fdopen(os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as f:
                 print(card.pid, file=f)
@@ -364,7 +368,8 @@ def launch(mode, folder, qml):
     if mode in ("touch", "motion", "power"):
         env["NIRI_Y900_DFPS"] = "1"
     if mode == "scale":
-        env.update(NIRI_Y900_TEST_ONLY="1920x1280", NIRI_Y900_RENDER_SCRATCH="1")
+        env.update(NIRI_Y900_TEST_ONLY="1920x1280", NIRI_Y900_RENDER_SCRATCH="1",
+                   NIRI_Y900_PRIVATE_PROBE="1920x1280")
     if mode == "half":
         env["NIRI_Y900_HALF_LAB"] = "1920x1280"
     (folder / "waiting").touch()

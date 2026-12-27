@@ -97,9 +97,12 @@ continuity and automatic return before moving to a separate driver trial.
   two changes, so the installed session keeps its original setting.
   No high-rate observer runs alongside the power samples. A tap ends
   the trial. Check the original seat even after interruption.
-- `scale` requires the separate scaling profile. The deliberate probe chord
-  is documented in the [probe instructions](../README.md#experimental-run-boundary).
-  Wait four seconds on the stable card before the chord. Require a rendered
+- `scale` requires the separate scaling profile. In this private session
+  the launcher sends one explicit probe datagram after four stable seconds.
+  It sets `NIRI_Y900_PRIVATE_PROBE=1920x1280` and disables the keyboard
+  trigger. The compositor verifies the seat, card PID, exclusive scene
+  and rendered-probe environment before invoking the same TEST_ONLY helper.
+  The test socket cannot request a real flip. Require a rendered
   TEST_ONLY result, an increased kernel check count and the same native
   framebuffer on the same plane before and after. No scaled scanout occurs.
   A verified return creates a root-only `scale.passed` in this runtime.

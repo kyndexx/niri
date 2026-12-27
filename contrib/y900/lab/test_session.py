@@ -281,6 +281,7 @@ class Checks(unittest.TestCase):
                 self.assertEqual("NIRI_Y900_DFPS" in env, mode in ("touch", "motion", "power"))
                 self.assertEqual("NIRI_Y900_TEST_ONLY" in env, mode == "scale")
                 self.assertEqual("NIRI_Y900_HALF_LAB" in env, mode == "half")
+                self.assertEqual("NIRI_Y900_PRIVATE_PROBE" in env, mode == "scale")
 
     def test_test_only_pass_requires_rendered_success_marker(self):
         for lines, accepted in [
@@ -290,18 +291,24 @@ class Checks(unittest.TestCase):
             ("", False),
         ]:
             signals = seat.queue.SimpleQueue()
-            seat.compositor_events(io.StringIO(lines), signals)
+            seat.compositor_events(io.StringIO("Y900_TEST_READY\n"), signals)
             fake = Mock(poll=lambda: None)
             with patch.object(seat, "read", return_value="tty8"), patch.object(seat, "log"), \
                     patch.object(seat, "ready_state"), patch.object(Path, "touch"), \
-                    patch.object(seat.time, "monotonic", side_effect=[0, 1, 26]), \
+                    patch.object(Path, "exists", return_value=True), \
+                    patch.object(seat.socket, "AF_UNIX", 1, create=True), \
+                    patch.object(seat.socket, "socket") as sock, \
+                    patch.object(seat.time, "monotonic", side_effect=[0, 4, 4, 4, 4.1, 8]), \
                     patch.object(seat.time, "sleep"):
+                send = sock.return_value.__enter__.return_value.sendto
+                send.side_effect = lambda *_: seat.compositor_events(io.StringIO(lines), signals)
                 args = fake, seat.queue.SimpleQueue(), fake, "scale", signals, self.folder
                 if accepted:
                     self.assertTrue(seat.run_scale(*args))
                 else:
                     with self.assertRaises(RuntimeError):
                         seat.run_scale(*args)
+                send.assert_called_once_with(b"1920x1280", str(self.folder / "xdg/y900-test-once"))
 
     def test_scaled_flip_needs_native_proof_and_all_markers_in_order(self):
         for ready, observations in [(True, "QUEUED PRESENTED RESTORING RESTORED"),

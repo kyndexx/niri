@@ -16,6 +16,7 @@ use crate::niri::LockRenderState;
 use crate::utils::with_toplevel_role;
 
 const KEY: &str = "NIRI_Y900_HALF_LAB";
+const PROBE: &str = "NIRI_Y900_PRIVATE_PROBE";
 const REQUEST: &str = "1920x1280";
 const LIMIT: Duration = Duration::from_millis(500);
 // The kernel predicts the first active scanline from the current line.
@@ -23,7 +24,7 @@ const LIMIT: Duration = Duration::from_millis(500);
 const BLANK: Duration = Duration::from_nanos((2860 - 2560) * 4180 * 1_000_000 / 1_434_576);
 
 pub(crate) fn requested() -> bool {
-    std::env::var_os(KEY).is_some()
+    std::env::var_os(KEY).is_some() || std::env::var_os(PROBE).is_some()
 }
 
 fn uid() -> u32 {
@@ -53,7 +54,6 @@ fn runtime() -> anyhow::Result<PathBuf> {
         );
     }
     for (name, value) in [
-        (KEY, REQUEST),
         ("XDG_VTNR", "8"),
         ("XDG_SEAT", "seat0"),
         ("XDG_SESSION_TYPE", "wayland"),
@@ -64,14 +64,22 @@ fn runtime() -> anyhow::Result<PathBuf> {
             "lab environment mismatch"
         );
     }
-    for conflict in [
-        "NIRI_Y900_DFPS",
-        "NIRI_Y900_TEST_ONLY",
-        "NIRI_Y900_RENDER_SCRATCH",
-    ] {
+    ensure!(std::env::var_os("NIRI_Y900_DFPS").is_none(), "DFPS active");
+    if std::env::var_os(PROBE).is_some() {
         ensure!(
-            std::env::var_os(conflict).is_none(),
-            "conflicting experiment"
+            cfg!(feature = "y900-test-only")
+                && std::env::var(PROBE).as_deref() == Ok(REQUEST)
+                && std::env::var_os(KEY).is_none()
+                && std::env::var("NIRI_Y900_TEST_ONLY").as_deref() == Ok(REQUEST)
+                && std::env::var("NIRI_Y900_RENDER_SCRATCH").as_deref() == Ok("1"),
+            "not an isolated rendered probe"
+        );
+    } else {
+        ensure!(
+            std::env::var(KEY).as_deref() == Ok(REQUEST)
+                && std::env::var_os("NIRI_Y900_TEST_ONLY").is_none()
+                && std::env::var_os("NIRI_Y900_RENDER_SCRATCH").is_none(),
+            "not an isolated half trial"
         );
     }
     ensure!(
@@ -121,7 +129,12 @@ pub(super) fn listen(handle: &LoopHandle<'static, State>) -> anyhow::Result<()> 
     if !requested() {
         return Ok(());
     }
-    let path = runtime()?.join("y900-half-once");
+    let probe = std::env::var_os(PROBE).is_some();
+    let path = runtime()?.join(if probe {
+        "y900-test-once"
+    } else {
+        "y900-half-once"
+    });
     let socket = UnixDatagram::bind(&path)?;
     fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
     socket.set_nonblocking(true)?;
@@ -137,6 +150,14 @@ pub(super) fn listen(handle: &LoopHandle<'static, State>) -> anyhow::Result<()> 
             };
             let removed = fs::remove_file(&path).is_ok();
             if valid && removed {
+                if probe {
+                    #[cfg(feature = "y900-test-only")]
+                    match private_probe(state) {
+                        Ok(()) => info!("Y900 TEST_ONLY passed for 1920x1280 -> 3840x2560; rendered=true; no flip"),
+                        Err(e) => warn!("Y900 TEST_ONLY unavailable or failed: {e:#}"),
+                    }
+                    return Ok(PostAction::Remove);
+                }
                 if let Err(e) = state.backend.tty().start_half(&mut state.niri) {
                     warn!("Y900_HALF_REJECTED {e}");
                 }
@@ -146,8 +167,19 @@ pub(super) fn listen(handle: &LoopHandle<'static, State>) -> anyhow::Result<()> 
             Ok(PostAction::Remove)
         })
         .map_err(|_| anyhow!("lab socket registration failed"))?;
-    info!("Y900_HALF_READY");
+    if probe {
+        info!("Y900_TEST_READY");
+    } else {
+        info!("Y900_HALF_READY");
+    }
     Ok(())
+}
+
+#[cfg(feature = "y900-test-only")]
+fn private_probe(state: &mut State) -> anyhow::Result<()> {
+    let output = state.niri.output_state.keys().next().context("no output")?;
+    check_scene(&state.niri, output, card_pid()?)?;
+    super::y900_probe::probe(state.backend.tty(), &state.niri, true)
 }
 
 fn check_scene(niri: &Niri, output: &Output, pid: i32) -> anyhow::Result<()> {
