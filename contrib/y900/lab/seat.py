@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Unprivileged half of a one-shot Y900 graphical display trial."""
 import json
+import importlib.util
 import os
 from pathlib import Path
 import queue
@@ -14,7 +15,7 @@ BASE = Path("/run/y900-display-niri")
 NIRI = BASE / "niri"
 PARAMS = Path("/sys/module/msm/parameters")
 VT = Path("/sys/class/tty/tty0/active")
-MODES = ("fixed", "touch", "motion", "scale")
+MODES = ("fixed", "touch", "motion", "scale", "power")
 
 
 def require(ok, why):
@@ -95,6 +96,67 @@ def card_output(stream, events):
             log("card diagnostic", line.strip()[:200])
 
 
+def run_power(card, events, compositor, folder):
+    spec = importlib.util.spec_from_file_location("meter", BASE / "refresh_power.py")
+    meter = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(meter)
+    baseline = health()
+    rows = []
+    last = 0
+
+    def alive():
+        nonlocal last
+        require(card.poll() is None and compositor.poll() is None and events.empty()
+                and read(VT) == "tty8", "interrupted power trial")
+        if time.monotonic() - last >= 1:
+            (folder / "pulse").touch()
+            last = time.monotonic()
+
+    def wait(seconds):
+        until = time.monotonic() + seconds
+        while time.monotonic() < until:
+            alive()
+            time.sleep(0.1)
+
+    # Run the existing unprivileged battery sampler in a separate process.
+    # The launcher must remain responsive to early exit and compositor loss.
+    for index, (rate, delta) in enumerate(((120, 0), (60, 1), (60, 1), (120, 2))):
+        alive()
+        if index in (1, 3):
+            require(health() == baseline + delta - 1, "unexpected timing before switch")
+            message("output", "DSI-1", "vrr", "on" if rate == 60 else "off")
+            wait(4.5)
+        ready_state(True, rate == 60, rate)
+        require(health() == baseline + delta, "unexpected timing before settling")
+        wait(20)
+        ready_state(True, rate == 60, rate)
+        log("power window", index + 1, rate)
+        with subprocess.Popen(["/usr/bin/python3", "-IB", BASE / "refresh_power.py",
+                               "sample", "--hz", str(rate), "--seconds", "60"],
+                              stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, text=True) as process:
+            try:
+                end = time.monotonic() + 64
+                while process.poll() is None:
+                    alive()
+                    require(time.monotonic() < end and health() == baseline + delta,
+                            "sampler late or timing changed")
+                    time.sleep(0.1)
+                require(process.returncode == 0, "incomplete battery sample")
+                rows.append(json.loads(process.stdout.read(8192)))
+            finally:
+                if process.poll() is None:
+                    process.kill()
+        ready_state(True, rate == 60, rate)
+        require(health() == baseline + delta, "unexpected timing after sample")
+    alive()
+    meter.compare(rows)
+    with (folder / "power.jsonl").open("x") as out:
+        for row in rows:
+            print(json.dumps(row, allow_nan=False), file=out)
+    log("completed power")
+    return True
+
+
 def run_card(card, events, compositor, mode):
     policy = mode in ("touch", "motion")
     expected = mode if policy else "fixed"
@@ -111,7 +173,12 @@ def run_card(card, events, compositor, mode):
             if event.startswith("READY "):
                 require(start is None and event == "READY " + expected, "card mode mismatch")
                 start = at
-                (Path(os.environ["HOME"]).parent / "visible").touch()
+                folder = Path(os.environ["HOME"]).parent
+                if mode == "power":
+                    (folder / "pulse").touch()
+                (folder / "visible").touch()
+                if mode == "power":
+                    return run_power(card, events, compositor, folder)
             elif event == "EXIT":
                 return
             elif policy:
@@ -184,7 +251,7 @@ def run_card(card, events, compositor, mode):
 
 
 def trial(mode, folder, qml):
-    policy = mode in ("touch", "motion")
+    policy = mode in ("touch", "motion", "power")
     if policy:
         health()
         require(read(Path("/etc/tb522fu/board")) == "lenovo-tb522fu" and
@@ -240,7 +307,7 @@ def launch(mode, folder, qml):
                QT_QPA_PLATFORM="wayland", QT_FORCE_STDERR_LOGGING="1",
                QT_LOGGING_RULES="qml.debug=true", NIRI_DISABLE_SYSTEM_MANAGER_NOTIFY="1",
                RUST_LOG="info,niri::backend::tty::y900_dfps=debug")
-    if mode in ("touch", "motion"):
+    if mode in ("touch", "motion", "power"):
         env["NIRI_Y900_DFPS"] = "1"
     if mode == "scale":
         env.update(NIRI_Y900_TEST_ONLY="1920x1280", NIRI_Y900_RENDER_SCRATCH="1")

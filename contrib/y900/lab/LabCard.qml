@@ -179,7 +179,7 @@ Window {
 
     Timer {
         id: deadline
-        interval: 30000
+        interval: Qt.application.arguments.indexOf("--power") >= 0 ? 350000 : 30000
         repeat: false
         onTriggered: card.finish()
     }

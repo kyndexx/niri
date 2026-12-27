@@ -20,7 +20,7 @@ PARAMS = Path("/sys/module/msm/parameters")
 QML = "/usr/lib/qt6/bin/qml"
 UNIT = "y900-display-seat.service"
 RESCUE = "y900-display-rescue.service"
-MODES = ("rehearse", "fixed", "touch", "motion", "scale")
+MODES = ("rehearse", "fixed", "touch", "motion", "scale", "power")
 
 
 def log(*parts):
@@ -139,7 +139,18 @@ def rescue(mode, name, parent, *identity):
     try:
         marker.touch(exist_ok=False)
         limit = time.monotonic() + 48
+        if mode == "power":
+            hard = time.monotonic() + 375
+            stamp = marker.stat().st_mtime_ns
         while marker.exists():
+            if mode == "power":
+                try:
+                    update = marker.stat().st_mtime_ns
+                except FileNotFoundError:
+                    break
+                if update != stamp:
+                    stamp = update
+                    limit = min(hard, time.monotonic() + 12)
             if select.select([fd], [], [], 0.1)[0] or time.monotonic() >= limit:
                 if not marker.exists():
                     break
@@ -165,7 +176,8 @@ def arm(mode, folder, identity):
     require(not marker.exists(), "unexpected rescue marker")
     run("systemd-run", "--unit=" + RESCUE, "--quiet", "--collect", "--service-type=exec",
         "-p", "StandardInput=null", "-p", "StandardOutput=journal", "-p", "StandardError=journal",
-        "-p", "TimeoutStartSec=3s", "-p", "RuntimeMaxSec=70s", "-p", "TimeoutStopSec=3s",
+        "-p", "TimeoutStartSec=3s", "-p", "RuntimeMaxSec=400s" if mode == "power" else "RuntimeMaxSec=70s",
+        "-p", "TimeoutStopSec=3s",
         "-p", "UMask=0077", "-p", "LimitCORE=0", "/usr/bin/python3", "-IBS",
         BASE / "guard.py", "_rescue", mode, folder.name, str(os.getpid()), *identity, timeout=4)
     wait_for(marker.exists, 2, "rescue not armed")
@@ -193,7 +205,7 @@ def ensure_bundle():
     require(os.geteuid() == 0 and Path(__file__).resolve() == BASE / "guard.py"
             and run("findmnt", "-n", "-o", "FSTYPE", "-T", BASE) == "tmpfs", "wrong lab root")
     for name in ("", "guard.py", "seat.py", "niri", "bench.kdl", "LabCard.qml",
-                 "watch_dfps.py", "check_console.py"):
+                 "watch_dfps.py", "check_console.py", "refresh_power.py"):
         path = BASE / name
         info = path.lstat()
         require(path.resolve() == path and info.st_uid == 0 and not info.st_mode & 0o022
@@ -263,7 +275,8 @@ def start_user(folder, user, mode, sid):
         "--property=User=" + user, "-p", "PAMName=login", "-p", "TimeoutStartSec=7s",
         "-p", "StandardInput=null", "-p", "StandardOutput=journal", "-p", "StandardError=journal",
         "-p", "WorkingDirectory=" + str(BASE), "-p", "UMask=0077",
-        "-p", "RuntimeMaxSec=65s", "-p", "TimeoutStopSec=4s", "-p", "LimitCORE=0",
+        "-p", "RuntimeMaxSec=395s" if mode == "power" else "RuntimeMaxSec=65s",
+        "-p", "TimeoutStopSec=4s", "-p", "LimitCORE=0",
         "--setenv=XDG_SESSION_TYPE=wayland", "--setenv=XDG_SESSION_CLASS=user",
         "--setenv=XDG_SEAT=seat0", "--setenv=XDG_VTNR=8",
         "/usr/bin/python3", "-IBS", BASE / "seat.py", "launch", mode, folder, QML, timeout=5)
@@ -341,6 +354,18 @@ def supervise(sid, user, owner, mode, panel, folder):
         run_supervised(sid, user, owner, mode, panel, folder, stack)
 
 
+def collect_power(folder):
+    path = folder / "power.jsonl"
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as f:
+        info = os.fstat(f.fileno())
+        require(stat.S_ISREG(info.st_mode) and info.st_uid == folder.stat().st_uid
+                and info.st_nlink == 1 and 0 < info.st_size < 8192, "invalid power report")
+        data = f.read(8192)
+    require(len(data) == info.st_size and len(data.splitlines()) == 4, "partial power report")
+    with (BASE / "power.jsonl").open("xb") as report:
+        report.write(data)
+
+
 def run_supervised(sid, user, owner, mode, panel, folder, stack):
     observer = None
     ok = BASE / (folder.name + ".ready")
@@ -380,14 +405,23 @@ def run_supervised(sid, user, owner, mode, panel, folder, stack):
         check_rescue()
         release.touch(exist_ok=False)
         log("lab active")
-        limit = time.monotonic() + 40
+        limit = time.monotonic() + (355 if mode == "power" else 40)
         visible_by = time.monotonic() + 12
+        pulse = None
+        pulse_deadline = visible_by
         while not (folder / "finished").exists():
             check_rescue()
             require(active() == "tty8" and armed.exists(), "lost trial or rescue")
             require(time.monotonic() < limit, "hard deadline")
             visible = (folder / "visible").exists()
             require(visible or time.monotonic() < visible_by, "test card absent")
+            if mode == "power" and visible:
+                current = (folder / "pulse").lstat().st_mtime_ns
+                require(time.monotonic() < pulse_deadline, "power sampler stalled")
+                if pulse != current:
+                    pulse = current
+                    pulse_deadline = time.monotonic() + 5
+                    os.utime(armed)
             if mode in ("fixed", "touch", "motion") and not observer and visible:
                 observer = start_observer(panel, mode)
                 ok.touch(exist_ok=False)
@@ -398,6 +432,8 @@ def run_supervised(sid, user, owner, mode, panel, folder, stack):
         require((folder / "success").exists() and active() == "tty8",
                 "trial stopped before completion")
         check_panel(panel)
+        if mode == "power":
+            collect_power(folder)
     finally:
         try:
             # Seal the sample before the VT handoff. Never make recovery

@@ -277,7 +277,7 @@ class Checks(unittest.TestCase):
                 self.assertTrue({"DISPLAY", "WAYLAND_DISPLAY", "NIRI_SOCKET"}.isdisjoint(env))
                 self.assertEqual(env["XDG_RUNTIME_DIR"], str(Path("/private/xdg")))
                 self.assertEqual(env["HOME"], str(Path("/private/home")))
-                self.assertEqual("NIRI_Y900_DFPS" in env, mode in ("touch", "motion"))
+                self.assertEqual("NIRI_Y900_DFPS" in env, mode in ("touch", "motion", "power"))
                 self.assertEqual("NIRI_Y900_TEST_ONLY" in env, mode == "scale")
 
     def simulate(self, *, mode="touch", fault=False, observation=True, toggle=True,
@@ -338,6 +338,64 @@ class Checks(unittest.TestCase):
         self.simulate(mode="fixed", toggle=False)
         self.assertFalse(self.commands)
         self.assertEqual([args for _, args in self.states], [(False,)])
+
+    def power_trial(self, interrupt):
+        clock = [1.]
+        count = [8]
+        rates = []
+        commands = []
+        fake = Mock(poll=lambda: None)
+        events = seat.queue.SimpleQueue()
+        meter = Mock()
+
+        def advance(dt):
+            clock[0] += dt
+            if interrupt and clock[0] >= 115:
+                events.put((clock[0], "EXIT"))
+
+        def toggle(*args):
+            commands.append(args[-1])
+            count[0] += 1
+
+        def process(args, **kwargs):
+            end = clock[0] + 60
+            rates.append(int(args[-3]))
+            proc.poll.side_effect = lambda: None if clock[0] < end else 0
+            proc.returncode = 0
+            proc.stdout.read.return_value = "{}"
+            wrapper = Mock()
+            wrapper.__enter__ = Mock(return_value=proc)
+            wrapper.__exit__ = Mock(return_value=False)
+            return wrapper
+
+        proc = Mock()
+        with patch.object(seat.time, "monotonic", side_effect=lambda: clock[0]), \
+                patch.object(seat.time, "sleep", side_effect=advance), \
+                patch.object(seat, "read", return_value="tty8"), patch.object(seat, "log"), \
+                patch.object(seat, "health", side_effect=lambda: count[0]), \
+                patch.object(seat, "message", side_effect=toggle), patch.object(seat, "ready_state"), \
+                patch.object(seat.importlib.util, "spec_from_file_location", return_value=Mock()), \
+                patch.object(seat.importlib.util, "module_from_spec", return_value=meter), \
+                patch.object(seat.subprocess, "Popen", side_effect=process), \
+                patch.object(Path, "touch"), patch.object(Path, "open") as save:
+            if interrupt:
+                with self.assertRaisesRegex(RuntimeError, "interrupted"):
+                    seat.run_power(fake, events, fake, self.folder)
+                proc.kill.assert_called_once()
+                save.assert_not_called()
+                self.assertEqual(commands, ["on"])
+            else:
+                self.assertTrue(seat.run_power(fake, events, fake, self.folder))
+                self.assertEqual(rates, [120, 60, 60, 120])
+                self.assertEqual(commands, ["on", "off"])
+                self.assertTrue(329 <= clock[0] < 340)
+                meter.compare.assert_called_once()
+
+    def test_power_waits_for_each_window_and_returns_to_manual(self):
+        self.power_trial(False)
+
+    def test_power_abort_stops_sampler_and_discards_partial_results(self):
+        self.power_trial(True)
 
     def test_missing_or_uncorrelated_boost_never_counts_as_success(self):
         for options in (dict(transitions=(7,)), dict(stimulus=False),

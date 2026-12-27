@@ -11,7 +11,8 @@ screen interruption and separately for each required reboot.
    Verify the expected ARM64 binary digest independently. Use the controller
    and matching display module from the Linux maintenance tree.
 2. Stage `niri`, `guard.py`, `seat.py`, `bench.kdl`, `LabCard.qml` and Linux
-   `y900/display/watch_dfps.py` in a new root-owned `/run/y900-display-niri`.
+   `y900/display/watch_dfps.py` and `y900/display/power/refresh_power.py`
+   in a new root-owned `/run/y900-display-niri`.
    Include the reviewed read-only `check_console.py` from
    `y900-porting/packages/tb522fu-usb-getty/` (USB-getty fix `9064ab5`).
    Check the staged sources and data against trusted local digests.
@@ -73,7 +74,8 @@ rejects experimental module parameters in this control. Require visible
 continuity and automatic return before moving to a separate driver trial.
 
 - `fixed` runs the graphical control without the refresh policy. Record
-  entry, the two halves of the stable card and exit separately.
+  entry, the two halves of the stable card and exit separately. Require
+  a clean `fixed.json` from the stock observer (`fixed_120` true).
 - `touch` and `motion` require the single-boot DFPS driver. The policy
   starts at four seconds. At twelve seconds tap the center once when
   prompted, or leave the animated trial untouched. The lab requests Off
@@ -84,14 +86,24 @@ continuity and automatic return before moving to a separate driver trial.
   at least eight intervals per segment, a fixed-rate tail and no anomalies.
   The launcher checks that the boost follows the tap or animation. An
   operator still needs to check for visible flashes and seam artifacts.
+- Run `power` only after the touch and motion controls pass. This holds
+  the same static card for about 330 seconds on battery power. Change
+  only the outer guard RuntimeMaxSec to 410s for this mode. Require
+  the same ambient, brightness, power profile and workload throughout.
+  The original unprivileged Linux meter samples 120, 60, 60, 120 Hz
+  after 20 s settling per 60 s window. Use `refresh_power.py compare`
+  on the four rows in `power.jsonl`. The private output policy owns the
+  two changes, so the installed session keeps its original setting.
+  No high-rate observer runs alongside the power samples. A tap ends
+  the trial. Check the original seat even after interruption.
 - `scale` requires the separate scaling profile. The deliberate probe chord
   is documented in the [probe instructions](../README.md#experimental-run-boundary).
   No automatic change of resolution or real scaled scanout occurs here.
 
 ## Exit and recovery
 
-Tap Exit or press Esc to leave early. Early exit is incomplete. After
-27 seconds the user process requests return. The supervisor allows 12
+Tap Exit or press Esc to leave early. Early exit is incomplete. Except for
+`power`, after 27 seconds the user process requests return. The supervisor allows 12
 seconds for the first card event and at most 40 seconds after releasing
 the graphical launcher. It seals the observer report before switching
 back. Even an observer error takes the same return path.
@@ -116,6 +128,12 @@ reboot. Keep only anonymized timings and remove the temporary lab files.
 
 Run `python3 -IB test_session.py` for the host checks. These use synthetic
 events, no user session and no display hardware.
+
+The longer `power` session has a separate 355 s supervisor limit. A pulse
+from the unprivileged sampler must advance within 5 s. If it stops, the
+guard returns to the owner. Each fresh pulse lets the guard renew its own
+root-owned rescue marker for 12 s, subject to a 375 s absolute ceiling.
+Without the first renewal, the original 48 s rescue remains in force.
 
 On 2026-12-27 an isolated x86_64 VM with systemd 263 exercised real PAM
 and VT switching with a mock owner, mock card and no board checks. Rehearsal
