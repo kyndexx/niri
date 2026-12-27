@@ -21,7 +21,7 @@ PARAMS = Path("/sys/module/msm/parameters")
 QML = "/usr/lib/qt6/bin/qml"
 UNIT = "y900-display-seat.service"
 RESCUE = "y900-display-rescue.service"
-MODES = ("rehearse", "fixed", "touch", "motion", "scale", "power", "half")
+MODES = ("rehearse", "fixed", "touch", "motion", "scale", "power", "half", "half-power")
 
 
 def log(*parts):
@@ -140,11 +140,11 @@ def rescue(mode, name, parent, *identity):
     try:
         marker.touch(exist_ok=False)
         limit = time.monotonic() + 48
-        if mode == "power":
+        if mode in ("power", "half-power"):
             hard = time.monotonic() + 375
             stamp = marker.stat().st_mtime_ns
         while marker.exists():
-            if mode == "power":
+            if mode in ("power", "half-power"):
                 try:
                     update = marker.stat().st_mtime_ns
                 except FileNotFoundError:
@@ -177,7 +177,7 @@ def arm(mode, folder, identity):
     require(not marker.exists(), "unexpected rescue marker")
     run("systemd-run", "--unit=" + RESCUE, "--quiet", "--collect", "--service-type=exec",
         "-p", "StandardInput=null", "-p", "StandardOutput=journal", "-p", "StandardError=journal",
-        "-p", "TimeoutStartSec=3s", "-p", "RuntimeMaxSec=400s" if mode == "power" else "RuntimeMaxSec=70s",
+        "-p", "TimeoutStartSec=3s", "-p", "RuntimeMaxSec=400s" if mode in ("power", "half-power") else "RuntimeMaxSec=70s",
         "-p", "TimeoutStopSec=3s",
         "-p", "UMask=0077", "-p", "LimitCORE=0", "/usr/bin/python3", "-IBS",
         BASE / "guard.py", "_rescue", mode, folder.name, str(os.getpid()), *identity, timeout=4)
@@ -263,13 +263,13 @@ def preflight(user, mode):
     elif mode != "rehearse":
         require((PARAMS / "y900_dfps_fault").read_text().strip() == "N" and
                 (PARAMS / "y900_test_only_safe").read_text().strip() == "Y", "driver not ready")
-        scaling = mode in ("scale", "half")
+        scaling = mode in ("scale", "half", "half-power")
         require((PARAMS / "y900_dfps").read_text().strip() == ("N" if scaling else "Y"),
                 "wrong profile")
         if scaling:
             scale_health()
-            ticket = BASE / "scale.passed"
-            if mode == "half":
+            ticket = BASE / ("half.passed" if mode == "half-power" else "scale.passed")
+            if mode in ("half", "half-power"):
                 info = ticket.lstat()
                 require(stat.S_ISREG(info.st_mode) and info.st_uid == 0 and info.st_nlink == 1
                         and info.st_mode & 0o777 == 0o600 and ticket.read_text() == str(scale_health()),
@@ -287,7 +287,7 @@ def start_user(folder, user, mode, sid):
         "--property=User=" + user, "-p", "PAMName=login", "-p", "TimeoutStartSec=7s",
         "-p", "StandardInput=null", "-p", "StandardOutput=journal", "-p", "StandardError=journal",
         "-p", "WorkingDirectory=" + str(BASE), "-p", "UMask=0077",
-        "-p", "RuntimeMaxSec=395s" if mode == "power" else "RuntimeMaxSec=65s",
+        "-p", "RuntimeMaxSec=395s" if mode in ("power", "half-power") else "RuntimeMaxSec=65s",
         "-p", "TimeoutStopSec=4s", "-p", "LimitCORE=0",
         "--setenv=XDG_SESSION_TYPE=wayland", "--setenv=XDG_SESSION_CLASS=user",
         "--setenv=XDG_SEAT=seat0", "--setenv=XDG_VTNR=8",
@@ -366,7 +366,7 @@ def supervise(sid, user, owner, mode, panel, folder):
         run_supervised(sid, user, owner, mode, panel, folder, stack)
 
 
-def collect_power(folder):
+def collect_power(folder, verified=None):
     path = folder / "power.jsonl"
     with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as f:
         info = os.fstat(f.fileno())
@@ -374,6 +374,16 @@ def collect_power(folder):
                 and info.st_nlink == 1 and 0 < info.st_size < 8192, "invalid power report")
         data = f.read(8192)
     require(len(data) == info.st_size and len(data.splitlines()) == 4, "partial power report")
+    if verified is not None:
+        records = []
+        for row, expected, checks in zip(data.splitlines(), (3840, 1920, 1920, 3840), verified):
+            result = json.loads(row)
+            require(checks == 16 and result["render"] == [expected, expected * 2 // 3],
+                    "route evidence mismatch")
+            result["route_samples"] = checks
+            result["kms_route"] = "4-VIG" if expected == 1920 else "2-DMA"
+            records.append(json.dumps(result, allow_nan=False))
+        data = ("\n".join(records) + "\n").encode("ascii")
     with (BASE / "power.jsonl").open("xb") as report:
         report.write(data)
 
@@ -410,12 +420,16 @@ def run_supervised(sid, user, owner, mode, panel, folder, stack):
     observer = None
     native = None
     startup = settled = None
+    scaled = None
+    phase = -1
+    sample_after = None
+    verified = [0] * 4
     verify_after = None
     presented = False
-    if mode in ("half", "scale"):
+    if mode in ("half", "scale", "half-power"):
         baseline = scale_health()
-        if mode == "half":
-            (BASE / "scale.passed").unlink()
+        if mode in ("half", "half-power"):
+            (BASE / ("half.passed" if mode == "half-power" else "scale.passed")).unlink()
     ok = BASE / (folder.name + ".ready")
     lab, leader = start_user(folder, user, mode, sid)
     identity = sid, user, owner, lab, leader
@@ -453,7 +467,7 @@ def run_supervised(sid, user, owner, mode, panel, folder, stack):
         check_rescue()
         release.touch(exist_ok=False)
         log("lab active")
-        limit = time.monotonic() + (355 if mode == "power" else 40)
+        limit = time.monotonic() + (355 if mode in ("power", "half-power") else 40)
         visible_by = time.monotonic() + 12
         pulse = None
         pulse_deadline = visible_by
@@ -463,7 +477,7 @@ def run_supervised(sid, user, owner, mode, panel, folder, stack):
             require(time.monotonic() < limit, "hard deadline")
             visible = (folder / "visible").exists()
             require(visible or time.monotonic() < visible_by, "test card absent")
-            if mode == "power" and visible:
+            if mode in ("power", "half-power") and visible:
                 current = (folder / "pulse").lstat().st_mtime_ns
                 require(time.monotonic() < pulse_deadline, "power sampler stalled")
                 if pulse != current:
@@ -475,7 +489,7 @@ def run_supervised(sid, user, owner, mode, panel, folder, stack):
                 ok.touch(exist_ok=False)
             if observer and observer.poll() is not None:
                 raise RuntimeError("observer exited early")
-            if mode in ("half", "scale") and visible and native is None:
+            if mode in ("half", "scale", "half-power") and visible and native is None:
                 # QML READY only promises submission. Initial configure,
                 # focus and buffer turnover may still be in progress.
                 if startup is None:
@@ -490,24 +504,40 @@ def run_supervised(sid, user, owner, mode, panel, folder, stack):
                         log("startup buffer changed", startup != native)
                         require(scale_health() == baseline, "premature scaling request")
                         ok.touch(exist_ok=False)
-            if mode == "half" and not presented and (folder / "presented").exists():
-                verify_route(native, snapshot(panel, True), True)
+            if mode in ("half", "half-power") and not presented and (folder / "presented").exists():
+                scaled = snapshot(panel, True)
+                verify_route(native, scaled, True)
                 require(not (folder / "restoring").exists(), "missed half observation")
                 presented = True
+            if mode == "half-power":
+                if phase < 3 and (folder / f"phase-{phase + 1}").exists():
+                    phase += 1
+                    sample_after = time.monotonic() + 1
+                # Stay clear of transitions. Require the same buffer during
+                # the settling period and each full 60 s measurement.
+                if sample_after and verified[phase] < 16 and time.monotonic() >= sample_after:
+                    half = phase in (1, 2)
+                    require(snapshot(panel, half) == (scaled if half else native),
+                            "static scanout buffer changed")
+                    scale_health()
+                    verified[phase] += 1
+                    sample_after += 5
             time.sleep(0.008 if mode == "half" else 0.06)
         check_rescue()
         require((folder / "success").exists() and active() == "tty8",
                 "trial stopped before completion")
         check_panel(panel)
-        if mode in ("half", "scale"):
+        if mode in ("half", "scale", "half-power"):
             require(native is not None and scale_health() > baseline, "no verified scaler check")
-            if mode == "half":
+            if mode in ("half", "half-power"):
                 require(presented and (folder / "restored").exists(), "incomplete flip evidence")
             else:
                 require((folder / "tested").exists(), "no rendered TEST_ONLY")
             verify_route(native, snapshot(panel, False), False)
-        if mode == "power":
-            collect_power(folder)
+        if mode in ("power", "half-power"):
+            if mode == "half-power":
+                require(verified == [16] * 4, "incomplete route evidence")
+            collect_power(folder, verified if mode == "half-power" else None)
     finally:
         try:
             # Seal the sample before the VT handoff. Never make recovery
@@ -560,8 +590,8 @@ def main():
     require(require_owner(sid, args.user, False) == owner
             and active() == "tty1", "owner not restored")
     check_console()
-    if args.mode == "scale":
-        with (BASE / "scale.passed").open("x") as passed:
+    if args.mode in ("scale", "half"):
+        with (BASE / (args.mode + ".passed")).open("x") as passed:
             passed.write(str(scale_health()))
     log("verified return", args.mode)
 

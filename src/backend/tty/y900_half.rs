@@ -17,6 +17,8 @@ use crate::utils::with_toplevel_role;
 
 const KEY: &str = "NIRI_Y900_HALF_LAB";
 const PROBE: &str = "NIRI_Y900_PRIVATE_PROBE";
+const STATIC: &str = "NIRI_Y900_STATIC_POWER";
+const STATIC_HOLD: Duration = Duration::from_secs(168);
 const REQUEST: &str = "1920x1280";
 const LIMIT: Duration = Duration::from_millis(500);
 // The kernel predicts the first active scanline from the current line.
@@ -68,6 +70,7 @@ fn runtime() -> anyhow::Result<PathBuf> {
     if std::env::var_os(PROBE).is_some() {
         ensure!(
             cfg!(feature = "y900-test-only")
+                && std::env::var_os(STATIC).is_none()
                 && std::env::var(PROBE).as_deref() == Ok(REQUEST)
                 && std::env::var_os(KEY).is_none()
                 && std::env::var("NIRI_Y900_TEST_ONLY").as_deref() == Ok(REQUEST)
@@ -77,6 +80,7 @@ fn runtime() -> anyhow::Result<PathBuf> {
     } else {
         ensure!(
             std::env::var(KEY).as_deref() == Ok(REQUEST)
+                && std::env::var_os(STATIC).is_none_or(|s| s == "168")
                 && std::env::var_os("NIRI_Y900_TEST_ONLY").is_none()
                 && std::env::var_os("NIRI_Y900_RENDER_SCRATCH").is_none(),
             "not an isolated half trial"
@@ -255,6 +259,7 @@ pub(super) struct Trial {
     queued: Duration,
     restore_queued: Option<Duration>,
     half_seq: Option<u32>,
+    held: bool,
 }
 
 fn valid_completion(
@@ -275,6 +280,20 @@ fn wait_for_flip() -> RedrawState {
     RedrawState::WaitingForVBlank {
         redraw_needed: false,
         slot: FrameSlot::Closed,
+    }
+}
+
+fn completion(trial: &Trial, seq: u32, at: Duration, now: Duration) -> bool {
+    if trial.held {
+        let (Some(first), Some(queued)) = (trial.half_seq, trial.restore_queued) else {
+            return false;
+        };
+        // Idle CRTCs need not count every tick when interrupts are masked.
+        // Both flips still require matching user_data and fresh timestamps.
+        (1..=20_500).contains(&seq.wrapping_sub(first))
+            && valid_completion(queued, at, now, None, seq)
+    } else {
+        valid_completion(trial.queued, at, now, trial.half_seq, seq)
     }
 }
 
@@ -375,7 +394,10 @@ impl Tty {
         let deadline = std::time::Instant::now() + LIMIT;
         niri.event_loop
             .insert_source(Timer::from_deadline(deadline), |_, _, state| {
-                state.backend.tty().abort_half("deadline");
+                let tty = state.backend.tty();
+                if !tty.half.as_ref().is_some_and(|trial| trial.held) {
+                    tty.abort_half("deadline");
+                }
                 TimeoutAction::Drop
             })
             .map_err(|_| anyhow!("deadline unavailable"))?;
@@ -413,6 +435,7 @@ impl Tty {
             queued,
             restore_queued: None,
             half_seq: None,
+            held: false,
         });
         info!("Y900_HALF_QUEUED");
         Ok(())
@@ -492,7 +515,7 @@ impl Tty {
         ensure!(
             &trial.output == output
                 && std::time::Instant::now() < trial.deadline
-                && valid_completion(trial.queued, at, get_monotonic_time(), trial.half_seq, seq),
+                && completion(trial, seq, at, get_monotonic_time()),
             "late or uncorrelated event"
         );
         ensure!(card_pid()? == trial.pid, "card changed");
@@ -513,20 +536,30 @@ impl Tty {
         }
         comp.y900_verify_half(&trial.ticket)?;
         trial.half_seq = Some(seq);
+        let mut hold = Duration::from_millis(120);
+        if std::env::var_os(STATIC).is_some() {
+            comp.y900_hold_static(&mut trial.ticket)?;
+            trial.held = true;
+            hold = STATIC_HOLD;
+            trial.deadline = std::time::Instant::now() + hold + LIMIT;
+            niri.event_loop
+                .insert_source(Timer::from_deadline(trial.deadline), |_, _, state| {
+                    state.backend.tty().abort_half("static deadline");
+                    TimeoutAction::Drop
+                })
+                .map_err(|_| anyhow!("static deadline unavailable"))?;
+        }
         info!("Y900_HALF_PRESENTED");
         // Give the independent observer time for one DPU state snapshot.
         // No timer starts the experiment. This one can only restore native.
         niri.event_loop
-            .insert_source(
-                Timer::from_duration(Duration::from_millis(120)),
-                |_, _, state| {
-                    let tty = state.backend.tty();
-                    if let Err(err) = tty.restore_half(&mut state.niri) {
-                        tty.abort_half(&err.to_string());
-                    }
-                    TimeoutAction::Drop
-                },
-            )
+            .insert_source(Timer::from_duration(hold), |_, _, state| {
+                let tty = state.backend.tty();
+                if let Err(err) = tty.restore_half(&mut state.niri) {
+                    tty.abort_half(&err.to_string());
+                }
+                TimeoutAction::Drop
+            })
             .map_err(|_| anyhow!("restore timer unavailable"))?;
         Ok(false)
     }
@@ -558,7 +591,7 @@ impl Tty {
             .unwrap()
             .compositor;
         let now = get_monotonic_time();
-        ensure!(now.saturating_sub(trial.queued) < LIMIT, "late restore");
+        ensure!(std::time::Instant::now() < trial.deadline, "late restore");
         info!("Y900_HALF_RESTORING");
         comp.y900_queue_native(
             &mut trial.ticket,

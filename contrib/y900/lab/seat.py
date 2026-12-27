@@ -16,7 +16,7 @@ BASE = Path("/run/y900-display-niri")
 NIRI = BASE / "niri"
 PARAMS = Path("/sys/module/msm/parameters")
 VT = Path("/sys/class/tty/tty0/active")
-MODES = ("fixed", "touch", "motion", "scale", "power", "half")
+MODES = ("fixed", "touch", "motion", "scale", "power", "half", "half-power")
 
 
 def require(ok, why):
@@ -97,11 +97,11 @@ def card_output(stream, events):
             log("card diagnostic", line.strip()[:200])
 
 
-def run_power(card, events, compositor, folder):
+def run_power(card, events, compositor, folder, scaling=None):
     spec = importlib.util.spec_from_file_location("meter", BASE / "refresh_power.py")
     meter = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(meter)
-    baseline = health()
+    baseline = health() if scaling is None else None
     rows = []
     last = 0
 
@@ -119,18 +119,54 @@ def run_power(card, events, compositor, folder):
             alive()
             time.sleep(0.1)
 
+    def expect(event, timeout):
+        end = time.monotonic() + timeout
+        while scaling.empty():
+            alive()
+            require(time.monotonic() < end, "missing static scale event")
+            time.sleep(0.02)
+        require(scaling.get_nowait() == event, "unexpected static scale event")
+
+    def verify(delta):
+        if scaling is not None:
+            require(scaling.empty(), "unexpected frame or early restore")
+        else:
+            require(health() == baseline + delta, "unexpected policy state")
+
+    if scaling is not None:
+        expect("READY", 1)
+        wait(4)
+        (folder / "preparing").touch(exist_ok=False)
+        wait(0.5)
+        require((BASE / (folder.name + ".ready")).exists(), "missing native reference")
+
     # Run the existing unprivileged battery sampler in a separate process.
     # The launcher must remain responsive to early exit and compositor loss.
     for index, (rate, delta) in enumerate(((120, 0), (60, 1), (60, 1), (120, 2))):
         alive()
-        if index in (1, 3):
+        if scaling is not None:
+            rate = 120
+            if index == 1:
+                with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as sock:
+                    sock.settimeout(0.2)
+                    sock.sendto(b"1920x1280", str(folder / "xdg/y900-half-once"))
+                expect("QUEUED", 0.8)
+                expect("PRESENTED", 0.8)
+                (folder / "presented").touch(exist_ok=False)
+            if index == 3:
+                expect("RESTORING", 10)
+                (folder / "restoring").touch(exist_ok=False)
+                expect("RESTORED", 0.8)
+                (folder / "restored").touch(exist_ok=False)
+            (folder / f"phase-{index}").touch(exist_ok=False)
+        elif index in (1, 3):
             require(health() == baseline + delta - 1, "unexpected timing before switch")
             message("output", "DSI-1", "vrr", "on" if rate == 60 else "off")
             wait(4.5)
-        ready_state(True, rate == 60, rate)
-        require(health() == baseline + delta, "unexpected timing before settling")
+        ready_state(scaling is None, rate == 60, rate)
+        verify(delta)
         wait(20)
-        ready_state(True, rate == 60, rate)
+        ready_state(scaling is None, rate == 60, rate)
         log("power window", index + 1, rate)
         with subprocess.Popen(["/usr/bin/python3", "-IB", BASE / "refresh_power.py",
                                "sample", "--hz", str(rate), "--seconds", "60"],
@@ -139,18 +175,25 @@ def run_power(card, events, compositor, folder):
                 end = time.monotonic() + 64
                 while process.poll() is None:
                     alive()
-                    require(time.monotonic() < end and health() == baseline + delta,
-                            "sampler late or timing changed")
+                    require(time.monotonic() < end, "sampler late")
+                    verify(delta)
                     time.sleep(0.1)
                 require(process.returncode == 0, "incomplete battery sample")
                 rows.append(json.loads(process.stdout.read(8192)))
             finally:
                 if process.poll() is None:
                     process.kill()
-        ready_state(True, rate == 60, rate)
-        require(health() == baseline + delta, "unexpected timing after sample")
+        ready_state(scaling is None, rate == 60, rate)
+        verify(delta)
     alive()
-    meter.compare(rows)
+    if scaling is None:
+        meter.compare(rows)
+    else:
+        meter.check_battery(rows)
+        for row, width in zip(rows, (3840, 1920, 1920, 3840)):
+            require(row["state"] == rows[0]["state"] and row["state"]["millihz"] == 120000,
+                    "incompatible native scanout")
+            row["render"] = [width, width * 2 // 3]
     with (folder / "power.jsonl").open("x") as out:
         for row in rows:
             print(json.dumps(row, allow_nan=False), file=out)
@@ -226,11 +269,12 @@ def run_card(card, events, compositor, mode, signals=None):
                 require(start is None and event == "READY " + expected, "card mode mismatch")
                 start = at
                 folder = Path(os.environ["HOME"]).parent
-                if mode == "power":
+                if mode in ("power", "half-power"):
                     (folder / "pulse").touch()
                 (folder / "visible").touch()
-                if mode == "power":
-                    return run_power(card, events, compositor, folder)
+                if mode in ("power", "half-power"):
+                    return run_power(card, events, compositor, folder,
+                                     signals if mode == "half-power" else None)
                 if mode in ("scale", "half"):
                     return run_scale(card, events, compositor, mode, signals, folder)
             elif event == "EXIT":
@@ -313,7 +357,7 @@ def trial(mode, folder, qml):
                 "board not accessible")
     signals = queue.SimpleQueue()
     compositor = subprocess.Popen([NIRI, "-c", BASE / "bench.kdl"], stdin=subprocess.DEVNULL,
-                                  stderr=subprocess.PIPE if mode in ("scale", "half") else None,
+                                  stderr=subprocess.PIPE if mode in ("scale", "half", "half-power") else None,
                                   text=True, errors="replace")
     card = None
     try:
@@ -332,10 +376,12 @@ def trial(mode, folder, qml):
         args = [qml, "-platform", "wayland", str(BASE / "LabCard.qml")]
         if policy:
             args += ["--", "--" + mode]
+        elif mode == "half-power":
+            args += ["--", "--power"]
         events = queue.SimpleQueue()
         card = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                 text=True, errors="replace", stdin=subprocess.DEVNULL)
-        if mode in ("scale", "half"):
+        if mode in ("scale", "half", "half-power"):
             name = folder / "xdg/y900-lab-card.pid"
             with os.fdopen(os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as f:
                 print(card.pid, file=f)
@@ -376,8 +422,10 @@ def launch(mode, folder, qml):
     if mode == "scale":
         env.update(NIRI_Y900_TEST_ONLY="1920x1280", NIRI_Y900_RENDER_SCRATCH="1",
                    NIRI_Y900_PRIVATE_PROBE="1920x1280")
-    if mode == "half":
+    if mode in ("half", "half-power"):
         env["NIRI_Y900_HALF_LAB"] = "1920x1280"
+    if mode == "half-power":
+        env["NIRI_Y900_STATIC_POWER"] = "168"
     (folder / "waiting").touch()
     release = BASE / (folder.name + ".release")
     for _ in range(320):

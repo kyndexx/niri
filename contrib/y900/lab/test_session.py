@@ -280,7 +280,8 @@ class Checks(unittest.TestCase):
                 self.assertEqual(env["HOME"], str(Path("/private/home")))
                 self.assertEqual("NIRI_Y900_DFPS" in env, mode in ("touch", "motion", "power"))
                 self.assertEqual("NIRI_Y900_TEST_ONLY" in env, mode == "scale")
-                self.assertEqual("NIRI_Y900_HALF_LAB" in env, mode == "half")
+                self.assertEqual("NIRI_Y900_HALF_LAB" in env, mode in ("half", "half-power"))
+                self.assertEqual("NIRI_Y900_STATIC_POWER" in env, mode == "half-power")
                 self.assertEqual("NIRI_Y900_PRIVATE_PROBE" in env, mode == "scale")
 
     def test_test_only_pass_requires_rendered_success_marker(self):
@@ -406,7 +407,7 @@ class Checks(unittest.TestCase):
         self.assertFalse(self.commands)
         self.assertEqual([args for _, args in self.states], [(False,)])
 
-    def power_trial(self, interrupt):
+    def power_trial(self, interrupt, half=False):
         clock = [1.]
         count = [8]
         rates = []
@@ -414,9 +415,23 @@ class Checks(unittest.TestCase):
         fake = Mock(poll=lambda: None)
         events = seat.queue.SimpleQueue()
         meter = Mock()
+        signals = seat.queue.SimpleQueue()
+        signals.put("READY")
+        resume = []
+
+        def flip(packet, destination):
+            self.assertEqual(packet, b"1920x1280")
+            self.assertTrue(destination.endswith("y900-half-once"))
+            signals.put("QUEUED")
+            signals.put("PRESENTED")
+            resume.append(clock[0] + 168)
 
         def advance(dt):
             clock[0] += dt
+            if resume and clock[0] >= resume[0]:
+                resume.clear()
+                signals.put("RESTORING")
+                signals.put("RESTORED")
             if interrupt and clock[0] >= 115:
                 events.put((clock[0], "EXIT"))
 
@@ -429,7 +444,7 @@ class Checks(unittest.TestCase):
             rates.append(int(args[-3]))
             proc.poll.side_effect = lambda: None if clock[0] < end else 0
             proc.returncode = 0
-            proc.stdout.read.return_value = "{}"
+            proc.stdout.read.return_value = '{"state":{"millihz":120000}}'
             wrapper = Mock()
             wrapper.__enter__ = Mock(return_value=proc)
             wrapper.__exit__ = Mock(return_value=False)
@@ -444,8 +459,17 @@ class Checks(unittest.TestCase):
                 patch.object(seat.importlib.util, "spec_from_file_location", return_value=Mock()), \
                 patch.object(seat.importlib.util, "module_from_spec", return_value=meter), \
                 patch.object(seat.subprocess, "Popen", side_effect=process), \
+                patch.object(seat.socket, "AF_UNIX", 1, create=True), \
+                patch.object(seat.socket, "socket") as sock, patch.object(Path, "exists", return_value=True), \
                 patch.object(Path, "touch"), patch.object(Path, "open") as save:
-            if interrupt:
+            if half:
+                sock.return_value.__enter__.return_value.sendto.side_effect = flip
+                self.assertTrue(seat.run_power(fake, events, fake, self.folder, signals))
+                self.assertEqual(rates, [120] * 4)
+                self.assertEqual(commands, [])
+                self.assertTrue(332 <= clock[0] < 340)
+                meter.check_battery.assert_called_once()
+            elif interrupt:
                 with self.assertRaisesRegex(RuntimeError, "interrupted"):
                     seat.run_power(fake, events, fake, self.folder)
                 proc.kill.assert_called_once()
@@ -463,6 +487,9 @@ class Checks(unittest.TestCase):
 
     def test_power_abort_stops_sampler_and_discards_partial_results(self):
         self.power_trial(True)
+
+    def test_static_scale_power_never_changes_refresh(self):
+        self.power_trial(False, half=True)
 
     def test_missing_or_uncorrelated_boost_never_counts_as_success(self):
         for options in (dict(transitions=(7,)), dict(stimulus=False),
