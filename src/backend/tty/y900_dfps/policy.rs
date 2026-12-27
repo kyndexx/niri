@@ -65,6 +65,19 @@ impl Activity {
         self.until = Some(now + HOLD);
     }
 
+    // Only the threshold matters. Stop reading damage once it is met,
+    // including when the scene contains more than one large surface.
+    pub(super) fn damage_regions(&mut self, now: Duration, areas: impl Iterator<Item = u64>) {
+        let mut remaining = MIN_PIXELS;
+        for area in areas {
+            if area >= remaining {
+                self.damage(now, MIN_PIXELS);
+                return;
+            }
+            remaining -= area;
+        }
+    }
+
     // Two substantial changes in a short interval. A lone redraw (clock tick,
     // buffer invalidation, etc.) must not keep an idle desktop fast.
     pub(super) fn damage(&mut self, now: Duration, pixels: u64) {
@@ -316,6 +329,20 @@ mod tests {
 
     fn ms(t: u64) -> Duration {
         Duration::from_millis(t)
+    }
+
+    #[test]
+    fn motion_stops_at_the_threshold_and_counts_only_one_change_per_frame() {
+        let mut activity = Activity::default();
+        activity.damage_regions(ms(0), [0, MIN_PIXELS - 1].into_iter());
+        let mut areas = [MIN_PIXELS - 1, 1, u64::MAX].into_iter();
+        activity.damage_regions(ms(10), areas.by_ref());
+        assert_eq!(areas.next(), Some(u64::MAX));
+        assert!(activity.fast_until(ms(10)).is_none());
+        activity.damage_regions(ms(110), [u64::MAX, MIN_PIXELS].into_iter());
+        assert_eq!(activity.fast_until(ms(110)), Some(ms(3110)));
+        activity.damage_regions(ms(120), std::iter::empty());
+        assert!(activity.fast_until(ms(3110)).is_none());
     }
 
     fn counts(after: Option<u64>) -> impl FnMut() -> Option<u64> {

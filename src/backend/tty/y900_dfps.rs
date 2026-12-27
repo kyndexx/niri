@@ -402,11 +402,8 @@ fn observe_scene<E: Element>(
     };
     if let Ok((Some(rects), _)) = damage {
         if !first {
-            let area = rects
-                .iter()
-                .map(|r| r.size.w as u64 * r.size.h as u64)
-                .sum();
-            activity.damage(now, area);
+            let areas = rects.iter().map(|r| r.size.w as u64 * r.size.h as u64);
+            activity.damage_regions(now, areas);
         }
     }
 }
