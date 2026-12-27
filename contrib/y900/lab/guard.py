@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Bound a single local Y900 niri trial. Runs under a transient system service."""
 import argparse
+from contextlib import ExitStack
 import json
 import os
 from pathlib import Path
@@ -9,6 +10,7 @@ import select
 import shutil
 import stat
 import subprocess
+import sys
 import tempfile
 import time
 
@@ -17,7 +19,8 @@ VT = Path("/sys/class/tty/tty0/active")
 PARAMS = Path("/sys/module/msm/parameters")
 QML = "/usr/lib/qt6/bin/qml"
 UNIT = "y900-display-seat.service"
-MODES = ("fixed", "touch", "motion", "scale")
+RESCUE = "y900-display-rescue.service"
+MODES = ("rehearse", "fixed", "touch", "motion", "scale")
 
 
 def log(*parts):
@@ -42,7 +45,7 @@ def session(sid):
     require(re.fullmatch(r"[a-zA-Z0-9]+", sid), "session id")
     keys = "Seat,Active,Name,VTNr,Type,Remote,LockedHint,Class,Service,Leader"
     args = [a for key in keys.split(",") for a in ("-p", key)]
-    fields = run("loginctl", "show-session", sid, *args).splitlines()
+    fields = run("loginctl", "show-session", sid, "--all", *args, timeout=1.5).splitlines()
     return dict(line.split("=", 1) for line in fields)
 
 
@@ -53,7 +56,9 @@ def require_owner(sid, user, foreground=True):
     if foreground:
         expected.update(Active="yes", LockedHint="no")
     require(expected.items() <= fields.items(), "original session changed or locked")
-    return fields["Leader"]
+    leader = fields["Leader"]
+    require(leader.isdecimal() and int(leader) > 1, "bad original leader")
+    return leader
 
 
 def wait_for(predicate, timeout, why):
@@ -63,27 +68,122 @@ def wait_for(predicate, timeout, why):
         time.sleep(0.05)
 
 
-def back(sid, user, owner):
-    current = active()
-    if current == "tty8":
+def check_console():
+    # Stage the reviewed read-only USB-getty checker alongside guard.py.
+    run("/usr/bin/python3", "-IBS", BASE / "check_console.py", timeout=6)
+
+
+def seat_sessions():
+    return run("loginctl", "show-seat", "seat0", "-p", "Sessions", "--value",
+               timeout=1.5).split()
+
+
+def verify_lab(sid, user, leader, foreground):
+    fields = session(sid)
+    expected = dict(Seat="seat0", VTNr="8", Name=user, Type="wayland", Remote="no",
+                    Class="user", Service="login", Leader=leader,
+                    Active="yes" if foreground else "no")
+    require(expected.items() <= fields.items(), "trial identity or activity changed")
+
+
+def check_source(sid, user, lab, leader):
+    # A crashed compositor can already have lost its PAM session. Never
+    # switch away from a replacement login or a newly started getty.
+    sessions = seat_sessions()
+    require(sid in sessions and set(sessions) <= {sid, lab}, "unexpected seat occupant")
+    if lab in sessions:
+        verify_lab(lab, user, leader, True)
+    else:
+        require(run("systemctl", "show", "getty@tty8.service", "-p", "ActiveState",
+                    "--value", timeout=1) == "inactive", "unexpected getty")
+
+
+def back(sid, user, owner, lab, leader):
+    def safe_to_return():
+        if active() != "tty8":
+            return False
+        check_source(sid, user, lab, leader)
         require(require_owner(sid, user, False) == owner, "lost original owner")
+        return active() == "tty8"
+
+    require(active() in ("tty1", "tty8"), "unrelated VT")
+    if safe_to_return():
         log("returning to original seat")
         try:
             run("loginctl", "activate", sid, timeout=2)
             wait_for(lambda: active() != "tty8", 1.5, "activation stalled")
-        except (RuntimeError, subprocess.SubprocessError):
-            if active() == "tty8" and require_owner(sid, user, False) == owner:
+        except (RuntimeError, OSError, subprocess.SubprocessError):
+            if safe_to_return():
                 run("chvt", "1", timeout=3)
-    require(active() == "tty1" and require_owner(sid, user, False) == owner,
+    wait_for(lambda: active() == "tty1" and session(sid).get("Active") == "yes",
+             2, "original session not active")
+    require(require_owner(sid, user, False) == owner and active() == "tty1",
             "different foreground session, no further VT change")
-    wait_for(lambda: session(sid).get("Active") == "yes", 2, "original session not active")
     log("original seat active")
+
+
+def rescue(mode, name, parent, *identity):
+    ensure_bundle()
+    require(mode in MODES and re.fullmatch(r"private-[a-z0-9_]+", name), "invalid rescue")
+    marker = BASE / (name + ".armed")
+    # The pidfd stays tied to this supervisor even after PID reuse.
+    fd = os.pidfd_open(int(parent))
+    try:
+        marker.touch(exist_ok=False)
+        limit = time.monotonic() + 48
+        while marker.exists():
+            if select.select([fd], [], [], 0.1)[0] or time.monotonic() >= limit:
+                if not marker.exists():
+                    break
+                if mode != "rehearse":
+                    log("independent rescue triggered")
+                    # An activation already submitted to logind can outlive
+                    # the guard process. Allow that request to settle first.
+                    if active() == "tty1":
+                        time.sleep(2)
+                    back(*identity)
+                else:
+                    log("rehearsal rescue triggered without activation")
+                break
+    finally:
+        os.close(fd)
+        marker.unlink(missing_ok=True)
+
+
+def arm(mode, folder, identity):
+    marker = BASE / (folder.name + ".armed")
+    require(not marker.exists(), "unexpected rescue marker")
+    run("systemd-run", "--unit=" + RESCUE, "--quiet", "--collect", "--service-type=exec",
+        "-p", "StandardInput=null", "-p", "StandardOutput=journal", "-p", "StandardError=journal",
+        "-p", "TimeoutStartSec=3s", "-p", "RuntimeMaxSec=70s", "-p", "TimeoutStopSec=3s",
+        "-p", "UMask=0077", "-p", "LimitCORE=0", "/usr/bin/python3", "-IBS",
+        BASE / "guard.py", "_rescue", mode, folder.name, str(os.getpid()), *identity, timeout=4)
+    wait_for(marker.exists, 2, "rescue not armed")
+    return marker
+
+
+def ensure_armed(marker):
+    require(marker.exists() and run("systemctl", "is-active", RESCUE, timeout=1) == "active",
+            "rescue unavailable")
+
+
+def watch_rescue(stack):
+    pid = run("systemctl", "show", RESCUE, "-p", "MainPID", "--value", timeout=1)
+    require(pid.isdecimal() and int(pid) > 1, "rescue has no process")
+    fd = os.pidfd_open(int(pid))
+    stack.callback(os.close, fd)
+
+    def check():
+        require(not select.select([fd], [], [], 0)[0], "rescue exited")
+
+    return check
 
 
 def ensure_bundle():
     require(os.geteuid() == 0 and Path(__file__).resolve() == BASE / "guard.py"
             and run("findmnt", "-n", "-o", "FSTYPE", "-T", BASE) == "tmpfs", "wrong lab root")
-    for name in ("", "guard.py", "seat.py", "niri", "bench.kdl", "LabCard.qml", "watch_dfps.py"):
+    for name in ("", "guard.py", "seat.py", "niri", "bench.kdl", "LabCard.qml",
+                 "watch_dfps.py", "check_console.py"):
         path = BASE / name
         info = path.lstat()
         require(path.resolve() == path and info.st_uid == 0 and not info.st_mode & 0o022
@@ -102,15 +202,16 @@ def preflight(user, mode):
             "missing user runtime")
     require(re.fullmatch("[a-z_][a-z0-9_-]*", user) and pwd.getpwnam(user).pw_uid >= 1000,
             "invalid desktop account")
+    check_console()
     require(active() == "tty1", "original VT not active")
     sid = run("loginctl", "show-seat", "seat0", "-p", "ActiveSession", "--value")
     owner = require_owner(sid, user)
-    sessions = run("loginctl", "show-seat", "seat0", "-p", "Sessions", "--value").split()
-    require(sid in sessions and all(session(i).get("VTNr") != "8" for i in sessions),
-            "VT occupied")
+    require(seat_sessions() == [sid], "additional seat session")
     require(run("systemctl", "show", "getty@tty8.service", "-p", "ActiveState", "--value")
-            == "inactive" and run("systemctl", "show", UNIT, "-p", "LoadState", "--value")
-            == "not-found", "reserved seat in use")
+            == "inactive", "getty in use")
+    for unit in (UNIT, RESCUE):
+        require(run("systemctl", "show", unit, "-p", "LoadState", "--value")
+                == "not-found", "reserved unit in use")
     if Path("/dev/vcs8").exists():
         require(subprocess.run(["fuser", "-s", "/dev/tty8"], timeout=2).returncode == 1,
                 "tty8 has a user")
@@ -119,7 +220,11 @@ def preflight(user, mode):
             (panel / "enabled").read_text().strip() == "enabled", "panel not on")
     require(int(Path("/sys/class/power_supply/qcom-battmgr-bat/capacity").read_text()) >= 40,
             "low battery")
-    if mode != "fixed":
+    if mode == "fixed":
+        require(not any((PARAMS / key).exists() for key in
+                        ("y900_dfps", "y900_dfps_fault", "y900_test_only_safe")),
+                "use original driver for fixed control")
+    elif mode != "rehearse":
         require((PARAMS / "y900_dfps_fault").read_text().strip() == "N" and
                 (PARAMS / "y900_test_only_safe").read_text().strip() == "Y", "driver not ready")
         require((PARAMS / "y900_dfps").read_text().strip() == ("N" if mode == "scale" else "Y"),
@@ -128,7 +233,7 @@ def preflight(user, mode):
     return sid, owner, panel
 
 
-def start_user(folder, user, mode):
+def start_user(folder, user, mode, sid):
     # pam_systemd accepts XDG_SEAT and XDG_VTNR without opening a controlling
     # terminal. Do not lock /dev/console to set up stdin or reset the tty.
     run("systemd-run", "--unit=" + UNIT, "--quiet", "--collect", "--service-type=exec",
@@ -140,16 +245,13 @@ def start_user(folder, user, mode):
         "--setenv=XDG_SEAT=seat0", "--setenv=XDG_VTNR=8",
         "/usr/bin/python3", "-IBS", BASE / "seat.py", "launch", mode, folder, QML, timeout=5)
     wait_for(lambda: (folder / "waiting").exists(), 5, "no PAM session")
-    sessions = run("loginctl", "show-seat", "seat0", "-p", "Sessions", "--value").split()
-    found = []
-    for sid in sessions:
-        info = session(sid)
-        if info.get("VTNr") == "8":
-            require(info["Name"] == user and info["Seat"] == "seat0" and
-                    info["Service"] == "login" and info["Remote"] == "no", "unknown tty8 session")
-            found.append(sid)
-    require(len(found) == 1, "no unique tty8 session")
-    return found[0]
+    leader = run("systemctl", "show", UNIT, "-p", "MainPID", "--value", timeout=1)
+    require(leader.isdecimal() and int(leader) > 1, "no trial process")
+    sessions = seat_sessions()
+    require(len(sessions) == 2 and sid in sessions, "no unique trial session")
+    lab, = set(sessions) - {sid}
+    verify_lab(lab, user, leader, False)
+    return lab, leader
 
 
 def start_observer(panel):
@@ -173,7 +275,11 @@ def start_observer(panel):
 
 def finish_observer(observer, mode):
     observer.terminate()
-    result = json.loads(observer.communicate(timeout=2)[0])
+    try:
+        result = json.loads(observer.communicate(timeout=2)[0])
+    except subprocess.TimeoutExpired:
+        observer.kill()
+        raise
     require(not result.get("error"), "observer failure")
     # A root-owned relative-time report only. Keep runtime files out of the home directory.
     result = {k: v for k, v in result.items() if not k.startswith("first_")}
@@ -184,39 +290,88 @@ def finish_observer(observer, mode):
 
 
 def supervise(sid, user, owner, mode, panel, folder):
+    with ExitStack() as stack:
+        run_supervised(sid, user, owner, mode, panel, folder, stack)
+
+
+def run_supervised(sid, user, owner, mode, panel, folder, stack):
     observer = None
     ok = BASE / (folder.name + ".ready")
+    lab, leader = start_user(folder, user, mode, sid)
+    identity = sid, user, owner, lab, leader
+    armed = arm(mode, folder, identity)
+    release = BASE / (folder.name + ".release")
+    attempted = False
     try:
-        lab = start_user(folder, user, mode)
-        require(active() in ("tty1", "tty8") and require_owner(sid, user, False) == owner,
+        check_console()
+        verify_lab(lab, user, leader, False)
+        ensure_armed(armed)
+        check_rescue = watch_rescue(stack)
+        require(require_owner(sid, user) == owner and active() == "tty1",
                 "unexpected seat before activation")
-        run("loginctl", "activate", lab)
+        check_rescue()
+        if mode == "rehearse":
+            release.touch(exist_ok=False)
+            wait_for(lambda: (folder / "rehearsed").exists(), 2, "no rehearsal acknowledgement")
+            require(require_owner(sid, user) == owner and active() == "tty1",
+                    "original seat changed during rehearsal")
+            check_rescue()
+            log("inactive PAM rehearsal acknowledged")
+            return
+
+        attempted = True
+        try:
+            run("loginctl", "activate", lab)
+        except subprocess.TimeoutExpired:
+            if active() == "tty1":
+                time.sleep(2)
+            raise
         wait_for(lambda: active() == "tty8", 2, "activation failed")
+        verify_lab(lab, user, leader, True)
+        ensure_armed(armed)
+        check_rescue()
+        release.touch(exist_ok=False)
         log("lab active")
-        limit = time.monotonic() + 44
-        while active() == "tty8" and not (folder / "finished").exists():
+        limit = time.monotonic() + 40
+        visible_by = time.monotonic() + 12
+        while not (folder / "finished").exists():
+            check_rescue()
+            require(active() == "tty8" and armed.exists(), "lost trial or rescue")
             require(time.monotonic() < limit, "hard deadline")
-            if mode in ("touch", "motion") and not observer and (folder / "visible").exists():
+            visible = (folder / "visible").exists()
+            require(visible or time.monotonic() < visible_by, "test card absent")
+            if mode in ("touch", "motion") and not observer and visible:
                 observer = start_observer(panel)
                 ok.touch(exist_ok=False)
             if observer and observer.poll() is not None:
                 raise RuntimeError("observer exited early")
             time.sleep(0.06)
+        check_rescue()
+        require((folder / "success").exists() and active() == "tty8",
+                "trial stopped before completion")
     finally:
         try:
+            # Seal the sample before the VT handoff. Never make recovery
+            # depend on the observer's exit code, report or timing.
             if observer:
                 finish_observer(observer, mode)
         finally:
-            # The unprivileged launcher waits until this VT handoff before exiting.
-            back(sid, user, owner)
-            ok.unlink(missing_ok=True)
-            if not (folder / "waiting").exists():
-                run("systemctl", "--no-block", "stop", UNIT)
+            try:
+                if attempted:
+                    back(*identity)
+                armed.unlink(missing_ok=True)
+            finally:
+                release.unlink(missing_ok=True)
+                ok.unlink(missing_ok=True)
 
 
 def main():
     import pwd
 
+    if sys.argv[1:2] == ["_rescue"]:
+        require(os.getppid() == 1 and os.environ.get("INVOCATION_ID"), "use rescue service")
+        rescue(*sys.argv[2:])
+        return
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("mode", choices=MODES)
     parser.add_argument("--user", required=True)
@@ -235,12 +390,18 @@ def main():
         supervise(sid, args.user, owner, args.mode, panel, folder)
     finally:
         if active() != "tty8":
-            wait_for(lambda: run("systemctl", "show", UNIT, "-p", "LoadState", "--value")
-                     == "not-found", 7, "lab session still exiting")
+            for unit in (UNIT, RESCUE):
+                wait_for(lambda: run("systemctl", "show", unit, "-p", "LoadState", "--value")
+                         == "not-found", 18, "trial service still exiting")
             require(folder.parent == BASE and folder.is_dir() and not folder.is_symlink(),
                     "runtime changed")
             shutil.rmtree(folder)
             log("temporary user directory removed")
+    wait_for(lambda: seat_sessions() == [sid], 3, "trial PAM session still exiting")
+    require(require_owner(sid, args.user, False) == owner
+            and active() == "tty1", "owner not restored")
+    check_console()
+    log("verified return", args.mode)
 
 
 if __name__ == "__main__":

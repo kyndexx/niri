@@ -12,6 +12,9 @@ screen interruption and separately for each required reboot.
    and matching display module from the Linux maintenance tree.
 2. Stage `niri`, `guard.py`, `seat.py`, `bench.kdl`, `LabCard.qml` and Linux
    `y900/display/watch_dfps.py` in a new root-owned `/run/y900-display-niri`.
+   Include the reviewed read-only `check_console.py` from
+   `y900-porting/packages/tb522fu-usb-getty/` (USB-getty fix `9064ab5`).
+   Check the staged sources and data against trusted local digests.
    Give only the executable and directory mode 0755. Use 0644 for source
    and configuration. Keep the directory and all files free of symlinks.
 3. Run `./niri validate -c bench.kdl` and
@@ -25,24 +28,49 @@ screen interruption and separately for each required reboot.
 
 ```sh
 cd /run/y900-display-niri
-sudo python3 -IBS ./guard.py fixed --user "$USER"
+sudo python3 -IBS ./guard.py rehearse --user "$USER"
 ```
 
 Do not use `StandardInput=tty`, `tty-fail` or `TTYReset=yes`. The initial
 attempt waited in the kernel's file-lock path before the compositor started.
 Remote logins then stalled. Keep stdin null and pass the seat and VT number
-through PAM. Use the exact disposable unit names and check that neither unit
-is present before starting a trial.
+through PAM. Confirm that the three disposable units
+`y900-display-{guard,seat,rescue}.service` are absent before starting.
+The console check requires the patched idle USB getty and no held or
+pending console lock. If it fails, stop the experiment. Never stop a
+lock holder. Keep a separate authenticated SSH connection available.
 
-## Run one approved trial
+## Rehearse the inactive PAM session first
+
+With explicit device access, run the following command using `rehearse`.
+This starts a temporary login on seat0 with null stdin, verifies that
+the inactive VT8 session leader matches the service PID, checks the
+independent rescue process and acknowledges the handshake on VT1.
+Neither process requests VT activation in this mode. No test compositor,
+card, private D-Bus or observer runs. Inspect the service result and
+require `verified return rehearse`, the original unlocked VT1 session,
+a successful new SSH login, an idle console lock and all three units
+collected. A successful launch of systemd-run alone only confirms startup.
+If PAM assigns another seat, leader or VT, investigate offline and keep
+the graphical trial disabled.
 
 ```sh
 cd /run/y900-display-niri
 sudo systemd-run --unit=y900-display-guard --collect --service-type=exec \
-    -p RuntimeMaxSec=82s -p TimeoutStopSec=8s -p UMask=0077 -p LimitCORE=0 \
+    -p StandardInput=null -p StandardOutput=journal -p StandardError=journal \
+    -p TimeoutStartSec=7s -p RuntimeMaxSec=82s -p TimeoutStopSec=8s -p UMask=0077 -p LimitCORE=0 \
     -p WorkingDirectory="$PWD" /usr/bin/python3 -IBS "$PWD/guard.py" \
-    fixed --user "$USER" --run
+    rehearse --user "$USER" --run
 ```
+
+## Run one approved graphical trial
+
+Repeat the read-only check and transient service command with the selected
+mode in place of `rehearse` only after the rehearsal passes and a screen
+interruption is approved. Verify the original driver and module digest
+independently before the first fixed 120 Hz control. The script also
+rejects experimental module parameters in this control. Require visible
+continuity and automatic return before moving to a separate driver trial.
 
 - `fixed` runs the graphical control without the refresh policy. Record
   entry, the two halves of the stable card and exit separately.
@@ -59,16 +87,26 @@ sudo systemd-run --unit=y900-display-guard --collect --service-type=exec \
 
 ## Exit and recovery
 
-Tap Exit or press Esc to leave early. After 27 seconds the user process
-requests return. The supervisor bounds the session independently and
-returns to the same owner before stopping the trial compositor. The
+Tap Exit or press Esc to leave early. Early exit is incomplete. After
+27 seconds the user process requests return. The supervisor allows 12
+seconds for the first card event and at most 40 seconds after releasing
+the graphical launcher. It seals the observer report before switching
+back. Even an observer error takes the same return path.
+
+A separate system service watches the supervisor via pidfd and attempts
+return on supervisor exit or after 48 seconds from arming. The supervisor
+also watches the rescue PID. Both check the original owner and lab identity
+before switching from VT8 to VT1. A changed seat, stalled logind or kernel
+failure can defeat automatic recovery. Use the independent authenticated
+connection to inspect the seat in that case. Do not switch blindly or
+stop unrelated units. Rescue never reboots the machine. The
 test application uses a private runtime directory, environment and D-Bus.
 Do not start the compositor with `--session` or run it as root.
 
 Inspect only the current trial's logs for `GUARD`, `SCREEN` and `Y900 DFPS`.
 On any fault or loss of visibility, stop testing. Verify the original
 active VT, owner, scale, saved preference, actual scanout and new SSH
-login. Confirm both temporary units have been collected. If restoration
+login. Confirm all three temporary units have been collected. If restoration
 is required, activate the verified original session first. Never target
 an unrelated seat. Return to the release driver on the next approved
 reboot. Keep only anonymized timings and remove the temporary lab files.

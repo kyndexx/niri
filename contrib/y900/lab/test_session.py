@@ -1,5 +1,6 @@
 """Exercise exclusive-session fail-safes without a DRM device or a seat."""
 import importlib.util
+from contextlib import ExitStack
 from pathlib import Path
 import unittest
 from unittest.mock import patch, Mock
@@ -65,52 +66,195 @@ class Checks(unittest.TestCase):
                 seat.message("output", "DSI-1", "vrr", "on")
             run.assert_not_called()
 
+    identity = ("1", "tester", "101", "2", "102")
+    folder = Path("private-fixture")
+
     def test_recovery_keeps_an_unrelated_vt_and_changed_owner(self):
         for vt in ("tty2", "tty8"):
             with patch.object(guard, "active", return_value=vt), \
+                    patch.object(guard, "check_source"), \
                     patch.object(guard, "require_owner", return_value="other"), \
                     patch.object(guard, "run") as run:
                 with self.assertRaises(RuntimeError):
-                    guard.back("3", "tester", "owner")
+                    guard.back(*self.identity)
                 run.assert_not_called()
 
+    def test_recovery_rejects_replacement_login(self):
+        with patch.object(guard, "active", return_value="tty8"), \
+                patch.object(guard, "seat_sessions", return_value=["1", "3"]), \
+                patch.object(guard, "run") as run:
+            with self.assertRaisesRegex(RuntimeError, "occupant"):
+                guard.back(*self.identity)
+            run.assert_not_called()
+
     def test_activation_fallback_is_limited_to_the_old_session(self):
-        with patch.object(guard, "active", side_effect=["tty8", "tty8", "tty1"]), \
+        vt = ["tty8"]
+
+        def switch(*args, **kwargs):
+            if args[0] == "loginctl":
+                raise guard.subprocess.TimeoutExpired("loginctl", 2)
+            vt[0] = "tty1"
+
+        with patch.object(guard, "active", side_effect=lambda: vt[0]), \
+                patch.object(guard, "check_source") as source, \
                 patch.object(guard, "session", return_value={"Active": "yes"}), \
-                patch.object(guard, "require_owner", return_value="leader"), \
-                patch.object(guard, "run", side_effect=[RuntimeError(), ""]) as run:
-            guard.back("1", "tester", "leader")
+                patch.object(guard, "require_owner", return_value="101"), \
+                patch.object(guard, "run", side_effect=switch) as run:
+            guard.back(*self.identity)
+            self.assertEqual(source.call_count, 2)
             self.assertEqual([c.args for c in run.call_args_list],
                              [("loginctl", "activate", "1"), ("chvt", "1")])
 
-    def test_missing_trial_session_returns_control_and_stops_activation(self):
-        folder = Mock()
-        folder.name = "private-fixture"
-        folder.__truediv__ = Mock(return_value=Mock(exists=lambda: False))
+    def test_missing_trial_session_never_stops_an_unverified_unit(self):
         with patch.object(guard, "start_user", side_effect=RuntimeError("timeout")), \
-                patch.object(guard, "back") as back, patch.object(guard, "run") as run, \
-                patch.object(Path, "unlink"):
+                patch.object(guard, "back") as back, patch.object(guard, "run") as run:
             with self.assertRaisesRegex(RuntimeError, "timeout"):
-                guard.supervise("1", "tester", "old", "fixed", None, folder)
-            back.assert_called_once_with("1", "tester", "old")
-            self.assertEqual(run.call_args.args, ("systemctl", "--no-block", "stop", guard.UNIT))
+                guard.supervise("1", "tester", "101", "fixed", None, self.folder)
+            back.assert_not_called()
+            run.assert_not_called()
 
     def test_no_controlling_terminal_or_system_desktop_environment(self):
-        folder = Path("private-check")
-        with patch.object(guard, "run", side_effect=[None, "1 2"]) as command, \
-                patch.object(guard, "session", side_effect=[{"VTNr": "1"}, {
-                    "Name": "tester", "VTNr": "8", "Seat": "seat0",
-                    "Remote": "no", "Service": "login"}]), patch.object(guard, "wait_for"):
-            self.assertEqual(guard.start_user(folder, "tester", "fixed"), "2")
-            args = command.call_args_list[0].args
-            for key in ("StandardInput=null", "TimeoutStartSec=7s", "--setenv=XDG_VTNR=8"):
-                self.assertIn(key, args)
-            self.assertFalse(any(str(k).startswith(("TTYPath=", "TTYReset=", "--session"))
-                                 for k in args))
+        for pid in ("102", "103"):
+            with patch.object(guard, "run", side_effect=[None, pid, "1 2"]) as command, \
+                    patch.object(guard, "session", return_value={
+                        "Name": "tester", "VTNr": "8", "Seat": "seat0",
+                        "Remote": "no", "Service": "login", "Class": "user",
+                        "Type": "wayland", "Active": "no", "Leader": "102"}), \
+                    patch.object(guard, "wait_for"):
+                if pid == "103":
+                    with self.assertRaisesRegex(RuntimeError, "identity"):
+                        guard.start_user(self.folder, "tester", "fixed", "1")
+                    continue
+                self.assertEqual(guard.start_user(self.folder, "tester", "fixed", "1"),
+                                 ("2", "102"))
+                args = command.call_args_list[0].args
+                for key in ("StandardInput=null", "TimeoutStartSec=7s", "--setenv=XDG_VTNR=8"):
+                    self.assertIn(key, args)
+                self.assertFalse(any(str(k).startswith(("TTYPath=", "TTYReset=", "--session"))
+                                     for k in args))
+
+    def setup_guard(self):
+        stack = ExitStack()
+        self.addCleanup(stack.close)
+        self.vt = "tty1"
+        self.markers = {"ready", "visible", "rehearsed"}
+        self.actions = []
+        self.armed = Mock(exists=lambda: True)
+        self.stub = {}
+
+        def activate(*args, **kwargs):
+            self.actions.append(args)
+            self.vt = "tty8"
+
+        for name in ("run", "back", "start_user", "arm", "ensure_armed", "verify_lab",
+                     "require_owner", "check_console", "active", "start_observer",
+                     "finish_observer", "watch_rescue", "log"):
+            self.stub[name] = stack.enter_context(patch.object(guard, name))
+        self.stub["run"].side_effect = activate
+        self.stub["back"].side_effect = lambda *args: self.actions.append("back")
+        self.stub["start_user"].return_value = ("2", "102")
+        self.stub["require_owner"].return_value = "101"
+        self.stub["arm"].return_value = self.armed
+        self.stub["active"].side_effect = lambda: self.vt
+        stack.enter_context(patch.object(Path, "touch"))
+        stack.enter_context(patch.object(Path, "unlink"))
+        stack.enter_context(patch.object(Path, "exists", lambda p: p.name in self.markers))
+
+    def supervise(self, mode):
+        guard.supervise(*self.identity[:3], mode, None, self.folder)
+
+    def test_rehearsal_never_switches_or_launches_graphics(self):
+        self.setup_guard()
+        self.supervise("rehearse")
+        self.stub["arm"].assert_called_once()
+        self.armed.unlink.assert_called_once()
+        self.stub["start_observer"].assert_not_called()
+        self.assertEqual(self.actions, [])
+        with patch.object(Path, "mkdir"), patch.object(Path, "exists", return_value=True), \
+                patch.object(seat.os, "execve") as execute, \
+                patch.object(seat, "read", return_value="tty1"):
+            seat.launch("rehearse", self.folder, "/test-qml")
+            execute.assert_not_called()
+
+    def test_lost_rehearsal_or_missing_release_never_starts_niri(self):
+        for vt, mode in (("tty8", "rehearse"), ("tty8", "fixed")):
+            with patch.object(Path, "mkdir"), patch.object(Path, "touch"), \
+                    patch.object(Path, "exists", return_value=False), \
+                    patch.object(seat.time, "sleep"), patch.object(seat.os, "execve") as execute, \
+                    patch.object(seat, "read", return_value=vt):
+                with self.assertRaises(RuntimeError):
+                    seat.launch(mode, self.folder, "/test-qml")
+                execute.assert_not_called()
+
+    def test_locked_console_and_unarmed_rescue_prevent_activation(self):
+        self.setup_guard()
+        for check in ("check_console", "ensure_armed", "require_owner", "verify_lab"):
+            self.stub[check].side_effect = RuntimeError("unsafe")
+            with self.assertRaisesRegex(RuntimeError, "unsafe"):
+                self.supervise("fixed")
+            self.stub[check].side_effect = None
+        self.assertEqual(self.actions, [])
+
+    def test_no_card_returns_without_waiting_for_hard_deadline(self):
+        self.setup_guard()
+        self.markers.clear()
+        with patch.object(guard.time, "monotonic", side_effect=[0, 0, 0, 13, 13]):
+            with self.assertRaisesRegex(RuntimeError, "card absent"):
+                self.supervise("fixed")
+        self.assertEqual(self.actions, [("loginctl", "activate", "2"), "back"])
+
+    def test_observer_failure_does_not_prevent_return(self):
+        self.setup_guard()
+        self.stub["start_observer"].return_value.poll.return_value = None
+        self.stub["finish_observer"].side_effect = RuntimeError("failed sample")
+        with patch.object(guard.time, "sleep",
+                          side_effect=lambda t: self.markers.update(("success", "finished"))):
+            with self.assertRaisesRegex(RuntimeError, "failed sample"):
+                self.supervise("motion")
+        self.assertEqual(self.actions, [("loginctl", "activate", "2"), "back"])
+
+    def test_rescue_exit_stops_graphical_trial(self):
+        self.setup_guard()
+        self.stub["watch_rescue"].return_value.side_effect = [None, None, RuntimeError("lost")]
+        with self.assertRaisesRegex(RuntimeError, "lost"):
+            self.supervise("fixed")
+        self.assertEqual(self.actions, [("loginctl", "activate", "2"), "back"])
+
+    def test_hard_deadline_returns_even_if_card_hangs(self):
+        self.setup_guard()
+        with patch.object(guard.time, "monotonic", side_effect=[0, 0, 0, 41]):
+            with self.assertRaisesRegex(RuntimeError, "hard deadline"):
+                self.supervise("fixed")
+        self.assertEqual(self.actions, [("loginctl", "activate", "2"), "back"])
+
+    def test_failed_return_leaves_rescue_armed(self):
+        self.setup_guard()
+        self.markers.update(("finished", "success"))
+        self.stub["back"].side_effect = RuntimeError("handoff failed")
+        with self.assertRaisesRegex(RuntimeError, "handoff"):
+            self.supervise("fixed")
+        self.armed.unlink.assert_not_called()
+
+    def test_independent_rescue_on_exit_and_timeout_except_rehearsal(self):
+        for mode, ready in (("fixed", [4]), ("fixed", []), ("rehearse", [4])):
+            with patch.object(guard, "ensure_bundle"), patch.object(guard, "log"), \
+                    patch.object(guard, "active", return_value="tty8"), \
+                    patch.object(guard.os, "pidfd_open", return_value=4, create=True), \
+                    patch.object(guard.os, "close"), patch.object(guard, "back") as back, \
+                    patch.object(guard.select, "select", return_value=(ready, [], [])), \
+                    patch.object(guard.time, "monotonic", side_effect=[0, 49]), \
+                    patch.object(Path, "touch"), patch.object(Path, "unlink"), \
+                    patch.object(Path, "exists", return_value=True):
+                guard.rescue(mode, self.folder.name, "100", *self.identity)
+                if mode == "rehearse":
+                    back.assert_not_called()
+                else:
+                    back.assert_called_once_with(*self.identity)
 
     def test_private_environment_for_every_trial(self):
         for mode in seat.MODES:
             with patch.object(Path, "mkdir"), patch.object(Path, "touch"), \
+                    patch.object(Path, "exists", return_value=True), \
                     patch.object(seat.os, "environ", {"DISPLAY": ":0", "NIRI_SOCKET": "old",
                                                      "HOME": "/real", "WAYLAND_DISPLAY": "old"}), \
                     patch.object(seat.os, "execve", side_effect=SystemExit) as execute, \

@@ -122,7 +122,7 @@ def run_card(card, events, compositor, mode):
         elapsed = time.monotonic() - start
         if elapsed >= 27:
             log("completed", mode, "driver_delta", last - baseline)
-            return
+            return True
         if policy:
             count = health()
             if last != count:
@@ -181,7 +181,8 @@ def trial(mode, folder, qml):
         card = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                 text=True, errors="replace", stdin=subprocess.DEVNULL)
         threading.Thread(target=card_output, args=(card.stdout, events), daemon=True).start()
-        run_card(card, events, compositor, mode)
+        if run_card(card, events, compositor, mode):
+            (folder / "success").touch(exist_ok=False)
     finally:
         # Keep the scanout alive until the owner has their VT back.
         (folder / "finished").touch(exist_ok=True)
@@ -216,8 +217,15 @@ def launch(mode, folder, qml):
     if mode == "scale":
         env.update(NIRI_Y900_TEST_ONLY="1920x1280", NIRI_Y900_RENDER_SCRATCH="1")
     (folder / "waiting").touch()
-    for _ in range(160):
-        if read(VT) == "tty8":
+    release = BASE / (folder.name + ".release")
+    for _ in range(320):
+        current = read(VT)
+        if mode == "rehearse":
+            require(current == "tty1", "unexpected VT during rehearsal")
+            if release.exists():
+                (folder / "rehearsed").touch(exist_ok=False)
+                return
+        elif current == "tty8" and release.exists():
             os.execve("/usr/bin/dbus-run-session", [
                 "dbus-run-session", "--", "/usr/bin/python3", "-IBS", __file__,
                 "trial", mode, str(folder), qml], env)
@@ -228,7 +236,8 @@ def launch(mode, folder, qml):
 if __name__ == "__main__":
     stage, test, path, runner = sys.argv[1:]
     private = Path(path)
-    require(os.geteuid() != 0 and test in MODES and private.parent == BASE
+    require(os.geteuid() != 0 and (test in MODES or (stage == "launch" and test == "rehearse"))
+            and private.parent == BASE
             and private.stat().st_uid == os.geteuid(), "invalid lab user or runtime")
     try:
         {"launch": launch, "trial": trial}[stage](test, private, runner)
