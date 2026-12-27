@@ -384,16 +384,23 @@ fn observe_scene<E: Element>(
     elements: &[E],
     now: Duration,
 ) {
-    let scene: Vec<_> = elements
-        .iter()
-        .filter(|e| e.kind() != Kind::Cursor)
-        .collect();
     let first = tracker.is_none();
     if first {
         activity.rebase();
     }
     let tracker = tracker.get_or_insert_with(|| OutputDamageTracker::from_output(output));
-    if let Ok((Some(rects), _)) = tracker.damage_output(1, &scene) {
+    // Most tablet frames contain no cursor. Borrow the original slice in
+    // that case instead of allocating another element list on every frame.
+    let damage = if elements.iter().any(|e| e.kind() == Kind::Cursor) {
+        let scene: Vec<_> = elements
+            .iter()
+            .filter(|e| e.kind() != Kind::Cursor)
+            .collect();
+        tracker.damage_output(1, &scene)
+    } else {
+        tracker.damage_output(1, elements)
+    };
+    if let Ok((Some(rects), _)) = damage {
         if !first {
             let area = rects
                 .iter()

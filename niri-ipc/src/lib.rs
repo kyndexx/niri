@@ -1718,7 +1718,7 @@ pub struct VrrToSet {
 }
 
 /// Discrete Y900 policy state, independent of adaptive sync.
-#[derive(Debug, Serialize, Deserialize, Clone)]
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
 pub struct Y900Dfps {
     /// Last accepted policy selection. A queued restoration keeps its previous value.

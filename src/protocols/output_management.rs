@@ -90,13 +90,43 @@ impl OutputManagementManagerState {
     }
 
     pub fn on_config_changed(&mut self, new_config: niri_config::Outputs) {
+        // Invalidate copies immediately, before the next outputs refresh.
+        let invalidate = self.current_state.values().any(|out| {
+            if out.y900_dfps.is_none() {
+                return false;
+            }
+            let name = OutputName::from_ipc_output(out);
+            self.current_config.find(&name) != new_config.find(&name)
+        });
         self.current_config = new_config;
+        if invalidate {
+            self.invalidate_configurations();
+        }
+    }
+
+    fn invalidate_configurations(&mut self) {
+        self.serial = self.serial.wrapping_add(1);
+        for data in self.clients.values() {
+            data.manager.done(self.serial);
+            for (conf, state) in &data.confs {
+                if matches!(state, OutputConfigurationState::Ongoing(_))
+                    && conf
+                        .data::<OutputConfigurationData>()
+                        .is_some_and(|data| data.serial == self.serial.wrapping_sub(1))
+                {
+                    conf.cancelled();
+                }
+            }
+        }
     }
 
     pub fn notify_changes(&mut self, new_state: HashMap<OutputId, niri_ipc::Output>) {
         let mut changed = false; /* most likely to end up true */
         for (output, conf) in new_state.iter() {
             if let Some(old) = self.current_state.get(output) {
+                // A policy-only IPC change can leave scanout unchanged but
+                // invalidate the saved mode copied by an in-flight EnableHead.
+                changed |= old.y900_dfps != conf.y900_dfps;
                 if old.vrr_enabled != conf.vrr_enabled {
                     changed = true;
                     for client in self.clients.values() {
@@ -259,13 +289,7 @@ impl OutputManagementManagerState {
         }
         if changed {
             self.current_state = new_state;
-            self.serial += 1;
-            for data in self.clients.values() {
-                data.manager.done(self.serial);
-                for conf in data.confs.keys() {
-                    conf.cancelled();
-                }
-            }
+            self.invalidate_configurations();
         }
     }
 }
@@ -628,6 +652,17 @@ where
                     return;
                 };
 
+                // A layout client can echo the live automatic rate. Keep the
+                // saved fixed mode that EnableHead copied from the profile.
+                if current_config.current_mode == Some(index)
+                    && current_config
+                        .y900_dfps
+                        .as_ref()
+                        .is_some_and(|p| p.enabled || p.pending || p.fault)
+                {
+                    return;
+                }
+
                 new_config.mode = Some(niri_config::output::Mode {
                     custom: false,
                     mode: niri_ipc::ConfiguredMode {
@@ -643,6 +678,15 @@ where
                 height,
                 refresh,
             } => {
+                // Synthetic CVT timings cannot represent a discrete panel
+                // mode. Preserve the profile while it owns the internal head.
+                if g_state.current_state.get(output_id).is_some_and(|out| {
+                    out.y900_dfps
+                        .as_ref()
+                        .is_some_and(|p| p.enabled || p.pending || p.fault)
+                }) {
+                    return;
+                }
                 let (width, height, refresh): (u16, u16, u32) =
                     match (width.try_into(), height.try_into(), refresh.try_into()) {
                         (Ok(width), Ok(height), Ok(refresh)) => (width, height, refresh),
@@ -714,6 +758,13 @@ where
                         return;
                     }
                 };
+                // The protocol reports hardware VRR. Its Disabled echo says
+                // nothing about this panel's independent discrete policy.
+                if g_state.current_state.get(output_id).is_some_and(|output| {
+                    output.y900_dfps.is_some() && output.vrr_enabled == vrr.is_some()
+                }) {
+                    return;
+                }
                 new_config.variable_refresh_rate = vrr;
             }
             _ => unreachable!(),
