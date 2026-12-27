@@ -21,7 +21,18 @@ PARAMS = Path("/sys/module/msm/parameters")
 QML = "/usr/lib/qt6/bin/qml"
 UNIT = "y900-display-seat.service"
 RESCUE = "y900-display-rescue.service"
-MODES = ("rehearse", "fixed", "touch", "motion", "scale", "power", "half", "half-power")
+MODES = ("rehearse", "fixed", "touch", "motion", "scale", "power", "half", "half-power",
+         "portrait-test", "portrait", "portrait-selftest")
+
+
+def route_mode(mode):
+    return {"portrait-test": "scale", "portrait": "half", "portrait-selftest": "half"}.get(mode, mode)
+
+
+def receipt(mode):
+    if mode in ("portrait-test", "portrait", "portrait-selftest"):
+        return BASE / "portrait-test.passed"
+    return BASE / ("half.passed" if mode == "half-power" else "scale.passed")
 
 
 def log(*parts):
@@ -263,13 +274,13 @@ def preflight(user, mode):
     elif mode != "rehearse":
         require((PARAMS / "y900_dfps_fault").read_text().strip() == "N" and
                 (PARAMS / "y900_test_only_safe").read_text().strip() == "Y", "driver not ready")
-        scaling = mode in ("scale", "half", "half-power")
+        scaling = route_mode(mode) in ("scale", "half", "half-power")
         require((PARAMS / "y900_dfps").read_text().strip() == ("N" if scaling else "Y"),
                 "wrong profile")
         if scaling:
             scale_health()
-            ticket = BASE / ("half.passed" if mode == "half-power" else "scale.passed")
-            if mode in ("half", "half-power"):
+            ticket = receipt(mode)
+            if route_mode(mode) in ("half", "half-power"):
                 info = ticket.lstat()
                 require(stat.S_ISREG(info.st_mode) and info.st_uid == 0 and info.st_nlink == 1
                         and info.st_mode & 0o777 == 0o600 and ticket.read_text() == str(scale_health()),
@@ -417,6 +428,8 @@ def verify_route(native, observed, half):
 
 
 def run_supervised(sid, user, owner, mode, panel, folder, stack):
+    profile = mode
+    mode = route_mode(profile)
     observer = None
     native = None
     startup = settled = None
@@ -426,12 +439,13 @@ def run_supervised(sid, user, owner, mode, panel, folder, stack):
     verified = [0] * 4
     verify_after = None
     presented = False
+    hit = False
     if mode in ("half", "scale", "half-power"):
         baseline = scale_health()
         if mode in ("half", "half-power"):
-            (BASE / ("half.passed" if mode == "half-power" else "scale.passed")).unlink()
+            receipt(profile).unlink()
     ok = BASE / (folder.name + ".ready")
-    lab, leader = start_user(folder, user, mode, sid)
+    lab, leader = start_user(folder, user, profile, sid)
     identity = sid, user, owner, lab, leader
     armed = arm(mode, folder, identity)
     release = BASE / (folder.name + ".release")
@@ -509,6 +523,10 @@ def run_supervised(sid, user, owner, mode, panel, folder, stack):
                 verify_route(native, scaled, True)
                 require(not (folder / "restoring").exists(), "missed half observation")
                 presented = True
+            if profile in ("portrait", "portrait-selftest") and not hit and (folder / "tapped").exists():
+                require(presented and (folder / "contact").exists(), "missing scaled touch down")
+                hit = True
+                log("scaled target verified")
             if mode == "half-power":
                 if phase < 3 and (folder / f"phase-{phase + 1}").exists():
                     phase += 1
@@ -526,6 +544,7 @@ def run_supervised(sid, user, owner, mode, panel, folder, stack):
         check_rescue()
         require((folder / "success").exists() and active() == "tty8",
                 "trial stopped before completion")
+        require(profile not in ("portrait", "portrait-selftest") or hit, "no verified scaled tap")
         check_panel(panel)
         if mode in ("half", "scale", "half-power"):
             require(native is not None and scale_health() > baseline, "no verified scaler check")
@@ -533,7 +552,14 @@ def run_supervised(sid, user, owner, mode, panel, folder, stack):
                 require(presented and (folder / "restored").exists(), "incomplete flip evidence")
             else:
                 require((folder / "tested").exists(), "no rendered TEST_ONLY")
-            verify_route(native, snapshot(panel, False), False)
+            restored = snapshot(panel, False)
+            if hit:
+                # Smithay checked the original FB at flip completion. A
+                # normal client redraw after touch may already have used
+                # another native buffer by the time the finger lifted.
+                verify_route(scaled, restored, True)
+            else:
+                verify_route(native, restored, False)
         if mode in ("power", "half-power"):
             if mode == "half-power":
                 require(verified == [16] * 4, "incomplete route evidence")
@@ -590,7 +616,7 @@ def main():
     require(require_owner(sid, args.user, False) == owner
             and active() == "tty1", "owner not restored")
     check_console()
-    if args.mode in ("scale", "half"):
+    if args.mode in ("scale", "half", "portrait-test"):
         with (BASE / (args.mode + ".passed")).open("x") as passed:
             passed.write(str(scale_health()))
     log("verified return", args.mode)

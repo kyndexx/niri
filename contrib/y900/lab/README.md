@@ -118,11 +118,42 @@ continuity and automatic return before moving to a separate driver trial.
   loses ownership it never replays old contents. The supervisor returns
   to the original session on missing evidence or an error. A successful
   trial establishes neither sustained operation nor battery savings.
+- `half-power` consumes the resulting `half.passed` receipt under the
+  same boot and bundle. Use `RuntimeMaxSec=410s` on the outer guard.
+  Keep 120 Hz, scale 2.5, the same brightness and battery supply. Allow
+  about 335 s for native, scaled, scaled and native windows. Each window
+  settles for at least 20 s then samples for 60 s. The two middle windows
+  use a single 168 s hold after verified presentation. The supervisor
+  checks the expected buffer and route 16 times per window. Compare the
+  four rows with `compare_render.py --dpu-static` from Linux's display
+  power directory. A disturbance invalidates the run.
+- `portrait-test` and `portrait` use a separate probe receipt on the
+  scaling boot. Both use a private copy of the KDL with transform 90.
+  The GPU rotates the scene. KMS still uses an unrotated 3840×2560
+  destination at 120 Hz. Wait six seconds after the orange circle
+  appears in `portrait`, then tap its center once. The down must occur
+  while the verified 1920×1280 buffer is active. It starts the protected
+  return flip before the normal focus redraw. The card confirms the
+  target on release without logging coordinates. Require CONTACT,
+  RESTORING, RESTORED, a matching target and the final native KMS route.
+  The saved native buffer must match at completion. A subsequent normal
+  redraw can use a new native buffer. A 12 s timeout returns without
+  credit for a missed tap. This checks a single point on a static card.
+- To test the mapping without a person, build a separate lab binary
+  with the extra `y900-lab-fixture` feature. Use `portrait-test` followed
+  by `portrait-selftest` with that same binary. Only the latter sets
+  `NIRI_Y900_PORTRAIT_FIXTURE=1`. Two seconds after presentation the
+  compositor rechecks VT, single client, card PID and the live buffer.
+  Its test backend sends one fixed point (1091, 727) through the ordinary
+  absolute input transform and Wayland delivery. No input is sent to
+  the kernel or other sessions. This profile requires a SYNTHETIC marker.
+  The manual profile rejects it. This cannot test the physical digitizer.
 
 ## Exit and recovery
 
-Tap Exit or press Esc to leave early. Early exit is incomplete. Except for
-`power`, after 27 seconds the user process requests return. The supervisor allows 12
+Tap Exit or press Esc to leave early. Early exit is incomplete. The fixed,
+touch and motion trials request return after 27 s. Short probes and flips
+finish as soon as the required evidence arrives. The supervisor allows 12
 seconds for the first card event and at most 40 seconds after releasing
 the graphical launcher. It seals the observer report before switching
 back. Even an observer error takes the same return path.
@@ -148,7 +179,7 @@ reboot. Keep only anonymized timings and remove the temporary lab files.
 Run `python3 -IB test_session.py` for the host checks. These use synthetic
 events, no user session and no display hardware.
 
-The longer `power` session has a separate 355 s supervisor limit. A pulse
+The longer `power` and `half-power` sessions have a 355 s supervisor limit. A pulse
 from the unprivileged sampler must advance within 5 s. If it stops, the
 guard returns to the owner. Each fresh pulse lets the guard renew its own
 root-owned rescue marker for 12 s, subject to a 375 s absolute ceiling.
@@ -182,3 +213,19 @@ blackout, flashing or console text. This checks one tap and one synthetic
 animation. It does not measure input-to-photon latency, long drags,
 application frame rates or the packaged desktop. See the Linux results
 directory for the experimental conditions.
+
+On the separate scale-only boot, the initial frame submitted by Qt
+sometimes changed before the request. The first comparison against that
+startup frame failed. The supervisor now compares two native observations
+at least 120 ms apart after the four-second warmup. It still requires the
+same plane and the same saved buffer for the untouched return.
+
+With Smithay `51b865e` and the private fixture, both portrait and landscape
+passed an independent rendered TEST_ONLY followed by real presentation,
+four VIGs and native restoration. In portrait, SYNTHETIC and CONTACT came
+2.003 s after presentation and the original framebuffer was confirmed
+7 ms later. The separate physical tap on an earlier build had ended the
+trial early even though the operator reported a normal picture. Repeat
+that manual trial on the current build before claiming hardware touch
+acceptance. Continuous app rendering, dragging and video overlays remain
+outside these single-frame checks.

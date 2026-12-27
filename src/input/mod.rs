@@ -5486,6 +5486,15 @@ impl State {
         // gestures. Otherwise an Overlay handle flush at the screen edge is
         // swallowed before it can receive its touch.
         let under = self.niri.contents_under(pos);
+        #[cfg(feature = "y900-half-lab")]
+        if !handle.is_grabbed()
+            && matches!(&under.window, Some((_, HitType::Input { .. })))
+            && under.surface.is_some()
+        {
+            if let Some(tty) = self.backend.tty_checked() {
+                tty.portrait_contact(&mut self.niri);
+            }
+        }
         let layer_owns_edge_touch = under
             .layer
             .as_ref()

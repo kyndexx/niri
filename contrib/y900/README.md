@@ -14,7 +14,7 @@ saved VRR preference intact. Use separate, coordinated
 ## Build in a disposable Linux copy
 
 Use neighboring copies of the niri and Smithay `y900/display-probe` trees.
-The tested niri base is `cc1c407a2e` with this series. Smithay `59af085`
+The tested niri base is `cc1c407a2e` with this series. Smithay `51b865e`
 includes the guarded atomic transaction, manual mode tickets, VT handoff
 and scratch renderer on top of `9d669a11`. Keep dependency and target caches inside
 the project. Use a complete Linux checkout for each tree.
@@ -42,6 +42,10 @@ cargo build --locked -p niri --bin niri --features y900-dfps,y900-test-only,y900
 
 Keep the checked-in lockfile and source URLs unchanged in the maintenance
 checkout. A local path override changes the resolution in the disposable copy.
+The optional `y900-lab-fixture` adds a fixed synthetic touch on the isolated
+portrait test card only. Include it in a separate test build and leave it
+out of normal builds. The [lab procedure](lab/README.md) distinguishes
+synthetic from physical touch.
 The static tests detect common regressions in call order and flags. They do
 not validate the kernel, GPU or allocation. The headless EGL test uses
 two synthetic outputs, fractional scaling, hit testing and protected windows.
@@ -78,7 +82,9 @@ before registering the scratch framebuffer.
 The guard rejects lock handoff, the screenshot UI, legacy KMS, active
 cursor/overlay planes, pending changes, unexpected geometry, framebuffer
 identity, modifier and differing device descriptors. Composition additionally
-requires idle unrotated SDR on the primary GPU. The kernel flag and primary
+requires idle SDR on the primary GPU. Only the private portrait probe
+permits a 90° transform. The keyboard probe requires normal orientation.
+The kernel flag and primary
 are checked again after rendering. A precondition failure before allocation
 does not consume the single attempt.
 Once allocation starts there is no retry within this compositor process.

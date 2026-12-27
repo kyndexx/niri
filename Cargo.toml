@@ -147,6 +147,8 @@ default = ["dbus", "systemd", "xdp-gnome-screencast"]
 y900-dfps = []
 # Private VT only. Requires an explicit one-shot launcher request.
 y900-half-lab = []
+# Optional fixed-point input fixture for the isolated portrait test only.
+y900-lab-fixture = ["y900-half-lab"]
 # Enables D-Bus support (serve various freedesktop and GNOME interfaces, accessibility tree, power button handling).
 dbus = ["dep:zbus", "dep:accesskit", "dep:accesskit_unix"]
 # Enables systemd integration (global environment, apps in transient scopes).

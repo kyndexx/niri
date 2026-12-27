@@ -279,10 +279,70 @@ class Checks(unittest.TestCase):
                 self.assertEqual(env["XDG_RUNTIME_DIR"], str(Path("/private/xdg")))
                 self.assertEqual(env["HOME"], str(Path("/private/home")))
                 self.assertEqual("NIRI_Y900_DFPS" in env, mode in ("touch", "motion", "power"))
-                self.assertEqual("NIRI_Y900_TEST_ONLY" in env, mode == "scale")
-                self.assertEqual("NIRI_Y900_HALF_LAB" in env, mode in ("half", "half-power"))
+                self.assertEqual("NIRI_Y900_TEST_ONLY" in env, mode in ("scale", "portrait-test"))
+                self.assertEqual("NIRI_Y900_HALF_LAB" in env,
+                                 mode in ("half", "half-power", "portrait", "portrait-selftest"))
                 self.assertEqual("NIRI_Y900_STATIC_POWER" in env, mode == "half-power")
-                self.assertEqual("NIRI_Y900_PRIVATE_PROBE" in env, mode == "scale")
+                self.assertEqual("NIRI_Y900_PRIVATE_PROBE" in env, mode in ("scale", "portrait-test"))
+                self.assertEqual(env.get("NIRI_Y900_PORTRAIT"),
+                                 "90" if mode in ("portrait", "portrait-test", "portrait-selftest") else None)
+                self.assertEqual("NIRI_Y900_PORTRAIT_FIXTURE" in env, mode == "portrait-selftest")
+
+    def test_portrait_requires_separate_probe(self):
+        self.assertNotEqual(guard.receipt("portrait"), guard.receipt("half"))
+        self.assertEqual(guard.receipt("portrait"), guard.receipt("portrait-test"))
+        self.assertEqual(guard.route_mode("portrait-test"), "scale")
+        self.assertEqual(guard.route_mode("portrait"), "half")
+
+    def test_portrait_only_accepts_one_hit_after_presentation(self):
+        cases = [(taps, False, False) for taps in [[], [(3, "TARGET")], [(8, "TOUCH")],
+                 [(8, "EXIT")], [(5, "TARGET")], [(8, "TARGET"), (8.25, "TARGET")]]]
+        cases.extend(([(8, "TARGET")], expected, observed)
+                     for expected in (False, True) for observed in (False, True))
+        for taps, expected, observed in cases:
+            clock = [0.]
+            fake = Mock(poll=lambda: None)
+            events = seat.queue.SimpleQueue()
+            signals = seat.queue.SimpleQueue()
+            signals.put("READY")
+
+            def send(*args):
+                signals.put("QUEUED")
+                signals.put("PRESENTED")
+
+            def advance(dt):
+                before = clock[0]
+                clock[0] += 0.25
+                for at, event in taps:
+                    if before < at <= clock[0]:
+                        events.put((at, event))
+                if before < 7 <= clock[0]:
+                    if observed:
+                        signals.put("SYNTHETIC")
+                    signals.put("CONTACT")
+                    signals.put("RESTORING")
+                    signals.put("RESTORED")
+
+            with ExitStack() as s:
+                s.enter_context(patch.dict(seat.os.environ, NIRI_Y900_PORTRAIT="90"))
+                if expected:
+                    s.enter_context(patch.dict(seat.os.environ, NIRI_Y900_PORTRAIT_FIXTURE="1"))
+                s.enter_context(patch.object(seat, "read", return_value="tty8"))
+                s.enter_context(patch.object(seat, "log"))
+                s.enter_context(patch.object(seat, "ready_state"))
+                s.enter_context(patch.object(Path, "exists", return_value=True))
+                s.enter_context(patch.object(Path, "touch"))
+                s.enter_context(patch.object(seat.time, "monotonic", lambda: clock[0]))
+                s.enter_context(patch.object(seat.time, "sleep", side_effect=advance))
+                s.enter_context(patch.object(seat.socket, "AF_UNIX", 1, create=True))
+                sock = s.enter_context(patch.object(seat.socket, "socket"))
+                sock.return_value.__enter__.return_value.sendto.side_effect = send
+                args = fake, events, fake, "half", signals, self.folder
+                if taps == [(8, "TARGET")] and expected == observed:
+                    self.assertTrue(seat.run_scale(*args))
+                else:
+                    with self.assertRaises(RuntimeError):
+                        seat.run_scale(*args)
 
     def test_test_only_pass_requires_rendered_success_marker(self):
         for lines, accepted in [

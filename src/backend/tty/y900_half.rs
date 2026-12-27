@@ -15,9 +15,60 @@ use crate::layout::LayoutElement as _;
 use crate::niri::LockRenderState;
 use crate::utils::with_toplevel_role;
 
+#[cfg(feature = "y900-lab-fixture")]
+#[path = "../../tests/test_input_backend.rs"]
+mod fixture;
+
+#[cfg(feature = "y900-lab-fixture")]
+fn portrait_fixture(state: &mut State) -> anyhow::Result<()> {
+    use fixture::{TestInputBackend, TestTouchDownEvent, TestTouchFrameEvent, TestTouchUpEvent};
+    use smithay::backend::input::{InputEvent, InputTime, TouchSlot};
+
+    // No system input device or configurable target. Only dispatch to this
+    // compositor after verifying the isolated card and its actual scanout.
+    runtime()?;
+    let tty = state.backend.tty();
+    let trial = tty.half.as_ref().context("no fixture frame")?;
+    ensure!(
+        trial.held
+            && trial.half_seq.is_some()
+            && trial.restore_queued.is_none()
+            && !trial.contact
+            && std::time::Instant::now() < trial.deadline
+            && trial.pid == card_pid()?
+            && std::env::var_os(PORTRAIT).is_some(),
+        "inactive portrait fixture"
+    );
+    check_scene(&state.niri, &trial.output, trial.pid)?;
+    let id = check_route(tty, &trial.output)?;
+    tty.devices[&id.node].surfaces[&id.crtc]
+        .compositor
+        .y900_verify_half(&trial.ticket)?;
+    let slot = TouchSlot::from(Some(0));
+    let time = InputTime::from_micros(get_monotonic_time().as_micros() as u64);
+    let frame = || InputEvent::<TestInputBackend>::TouchFrame {
+        event: TestTouchFrameEvent { time },
+    };
+    info!("Y900_HALF_SYNTHETIC");
+    state.process_input_event(InputEvent::<TestInputBackend>::TouchDown {
+        event: TestTouchDownEvent {
+            time,
+            slot,
+            location: (1091., 727.).into(),
+        },
+    });
+    state.process_input_event(frame());
+    state.process_input_event(InputEvent::<TestInputBackend>::TouchUp {
+        event: TestTouchUpEvent { time, slot },
+    });
+    state.process_input_event(frame());
+    Ok(())
+}
+
 const KEY: &str = "NIRI_Y900_HALF_LAB";
 const PROBE: &str = "NIRI_Y900_PRIVATE_PROBE";
 const STATIC: &str = "NIRI_Y900_STATIC_POWER";
+const PORTRAIT: &str = "NIRI_Y900_PORTRAIT";
 const STATIC_HOLD: Duration = Duration::from_secs(168);
 const REQUEST: &str = "1920x1280";
 const LIMIT: Duration = Duration::from_millis(500);
@@ -67,6 +118,12 @@ fn runtime() -> anyhow::Result<PathBuf> {
         );
     }
     ensure!(std::env::var_os("NIRI_Y900_DFPS").is_none(), "DFPS active");
+    if let Some(orientation) = std::env::var_os(PORTRAIT) {
+        ensure!(
+            orientation == "90" && std::env::var_os(STATIC).is_none(),
+            "unexpected portrait trial"
+        );
+    }
     if std::env::var_os(PROBE).is_some() {
         ensure!(
             cfg!(feature = "y900-test-only")
@@ -237,9 +294,14 @@ fn check_scene(niri: &Niri, output: &Output, pid: i32) -> anyhow::Result<()> {
         "casting"
     );
     let state = niri.output_state.get(output).context("missing output")?;
+    let orientation = if std::env::var_os(PORTRAIT).is_some() {
+        Transform::_90
+    } else {
+        Transform::Normal
+    };
     ensure!(
         niri.output_state.len() == 1
-            && output.current_transform() == Transform::Normal
+            && output.current_transform() == orientation
             && output.current_scale().fractional_scale() == 2.5
             && state.lock_surface.is_none()
             && matches!(state.lock_render_state, LockRenderState::Unlocked)
@@ -260,6 +322,7 @@ pub(super) struct Trial {
     restore_queued: Option<Duration>,
     half_seq: Option<u32>,
     held: bool,
+    contact: bool,
 }
 
 fn valid_completion(
@@ -358,6 +421,22 @@ fn check_route(tty: &Tty, output: &Output) -> anyhow::Result<TtyOutputState> {
 }
 
 impl Tty {
+    // A real down on the card ends the portrait hold. The return transaction
+    // rechecks the live half-size FB before input can cause a new drawing.
+    // Delivery to the client and its ordinary redraw are left intact.
+    pub(crate) fn portrait_contact(&mut self, niri: &mut Niri) {
+        let Some(trial) = &mut self.half else {
+            return;
+        };
+        if trial.held && trial.restore_queued.is_none() && std::env::var_os(PORTRAIT).is_some() {
+            trial.contact = true;
+            info!("Y900_HALF_CONTACT");
+            if let Err(err) = self.restore_half(niri) {
+                self.abort_half(&err.to_string());
+            }
+        }
+    }
+
     fn start_half(&mut self, niri: &mut Niri) -> anyhow::Result<()> {
         ensure!(self.half.is_none(), "already pending");
         let output = niri
@@ -421,7 +500,7 @@ impl Tty {
         let ticket = s.compositor.y900_queue_half(
             renderer,
             output.current_scale().fractional_scale(),
-            Transform::Normal,
+            output.current_transform(),
             &elements,
             deadline,
             (OutputPresentationFeedback::new(&output), queued),
@@ -436,6 +515,7 @@ impl Tty {
             restore_queued: None,
             half_seq: None,
             held: false,
+            contact: false,
         });
         info!("Y900_HALF_QUEUED");
         Ok(())
@@ -486,7 +566,13 @@ impl Tty {
             state.last_drm_sequence = Some(seq);
             state.frame_clock.presented(at);
         }
-        if !ok || redraw_needed {
+        // Only a return already submitted on touch can have queued client
+        // damage. Never replay a frame to satisfy that damage.
+        let returning = self
+            .half
+            .as_ref()
+            .is_some_and(|t| t.contact && t.restore_queued.is_some());
+        if !ok || (redraw_needed && !returning) {
             self.abort_half("failed flip or scene changed");
             if redraw_needed {
                 niri.queue_redraw(output);
@@ -501,6 +587,9 @@ impl Tty {
             }
             Ok(false) => (),
             Err(err) => self.abort_half(&err.to_string()),
+        }
+        if redraw_needed {
+            niri.queue_redraw(output);
         }
     }
 
@@ -537,10 +626,15 @@ impl Tty {
         comp.y900_verify_half(&trial.ticket)?;
         trial.half_seq = Some(seq);
         let mut hold = Duration::from_millis(120);
-        if std::env::var_os(STATIC).is_some() {
+        let portrait = std::env::var_os(PORTRAIT).is_some();
+        if std::env::var_os(STATIC).is_some() || portrait {
             comp.y900_hold_static(&mut trial.ticket)?;
             trial.held = true;
-            hold = STATIC_HOLD;
+            hold = if portrait {
+                Duration::from_secs(12)
+            } else {
+                STATIC_HOLD
+            };
             trial.deadline = std::time::Instant::now() + hold + LIMIT;
             niri.event_loop
                 .insert_source(Timer::from_deadline(trial.deadline), |_, _, state| {
@@ -550,11 +644,28 @@ impl Tty {
                 .map_err(|_| anyhow!("static deadline unavailable"))?;
         }
         info!("Y900_HALF_PRESENTED");
+        #[cfg(feature = "y900-lab-fixture")]
+        if portrait && std::env::var("NIRI_Y900_PORTRAIT_FIXTURE").as_deref() == Ok("1") {
+            niri.event_loop
+                .insert_source(
+                    Timer::from_duration(Duration::from_secs(2)),
+                    |_, _, state| {
+                        if let Err(err) = portrait_fixture(state) {
+                            state.backend.tty().abort_half(&err.to_string());
+                        }
+                        TimeoutAction::Drop
+                    },
+                )
+                .map_err(|_| anyhow!("fixture timer unavailable"))?;
+        }
         // Give the independent observer time for one DPU state snapshot.
         // No timer starts the experiment. This one can only restore native.
         niri.event_loop
             .insert_source(Timer::from_duration(hold), |_, _, state| {
                 let tty = state.backend.tty();
+                if tty.half.as_ref().is_none_or(|t| t.restore_queued.is_some()) {
+                    return TimeoutAction::Drop;
+                }
                 if let Err(err) = tty.restore_half(&mut state.niri) {
                     tty.abort_half(&err.to_string());
                 }

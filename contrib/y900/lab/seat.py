@@ -16,7 +16,8 @@ BASE = Path("/run/y900-display-niri")
 NIRI = BASE / "niri"
 PARAMS = Path("/sys/module/msm/parameters")
 VT = Path("/sys/class/tty/tty0/active")
-MODES = ("fixed", "touch", "motion", "scale", "power", "half", "half-power")
+MODES = ("fixed", "touch", "motion", "scale", "power", "half", "half-power",
+         "portrait-test", "portrait", "portrait-selftest")
 
 
 def require(ok, why):
@@ -44,6 +45,8 @@ def output(data, policy):
     index = panel["current_mode"]
     require(type(index) is int and 0 <= index < len(panel["modes"]), "inactive mode")
     mode = panel["modes"][index]
+    if "NIRI_Y900_PORTRAIT" in os.environ:
+        require(panel["logical"]["transform"] == "90", "portrait transform absent")
     require((mode["width"], mode["height"]) == (3840, 2560)
             and panel["logical"]["scale"] == 2.5, "geometry changed")
     rate = mode["refresh_rate"]
@@ -89,7 +92,7 @@ def ready_state(policy, enabled=False, rate=120):
 
 def card_output(stream, events):
     for line in stream:
-        event = re.fullmatch(r".*?\bY900_CARD_(READY (?:fixed|motion|touch)|PROMPT|MOTION|TOUCH|EXIT)",
+        event = re.fullmatch(r".*?\bY900_CARD_(READY (?:fixed|motion|touch)|PROMPT|MOTION|TOUCH|TARGET|EXIT)",
                              line.strip())
         if event:
             events.put((time.monotonic(), event[1]))
@@ -215,25 +218,42 @@ def compositor_events(stream, result):
 
 
 def run_scale(card, events, compositor, mode, signals, folder):
+    target = mode == "half" and os.environ.get("NIRI_Y900_PORTRAIT") == "90"
+    shown = None
+    tapped = None
     # A successful session start is not evidence of a successful test.
     stages = (["PROBE", "TESTED"] if mode == "scale" else
               ["READY", "QUEUED", "PRESENTED", "RESTORING", "RESTORED"])
+    if target:
+        stages.insert(3, "CONTACT")
+        if os.environ.get("NIRI_Y900_PORTRAIT_FIXTURE") == "1":
+            stages.insert(3, "SYNTHETIC")
     sent = False
     preparing = False
     start = time.monotonic()
     deadline = start + 6
     while True:
-        require(card.poll() is None and compositor.poll() is None and events.empty()
-                and read(VT) == "tty8", "scale trial interrupted")
+        require(card.poll() is None and compositor.poll() is None and read(VT) == "tty8",
+                "scale trial interrupted")
         require(time.monotonic() < deadline, "missing scale evidence")
         while not signals.empty():
             signal = signals.get_nowait()
             require(stages and stages.pop(0) == signal, "unexpected or failed scale event")
             require(signal in ("READY", "PROBE") or sent, "unsolicited scale operation")
-            if signal in ("TESTED", "PRESENTED", "RESTORING", "RESTORED"):
+            if target and signal == "PRESENTED":
+                shown = time.monotonic()
+            if signal in ("TESTED", "PRESENTED", "CONTACT", "RESTORING", "RESTORED"):
                 (folder / signal.lower()).touch(exist_ok=False)
             log("scale", signal)
-        if not stages:
+        while not events.empty():
+            at, event = events.get_nowait()
+            require(target and tapped is None and event == "TARGET" and shown is not None
+                    and at > shown and "CONTACT" not in stages,
+                    "unexpected tap or exit")
+            tapped = at
+            (folder / "tapped").touch(exist_ok=False)
+            log("portrait target hit")
+        if not stages and (not target or (tapped is not None and time.monotonic() >= tapped + 0.4)):
             ready_state(False)
             return True
         if not sent and stages[0] in ("TESTED", "QUEUED") and time.monotonic() >= start + 4:
@@ -248,7 +268,7 @@ def run_scale(card, events, compositor, mode, signals, folder):
                 path = "xdg/y900-test-once" if mode == "scale" else "xdg/y900-half-once"
                 sock.sendto(b"1920x1280", str(folder / path))
             sent = True
-            deadline = time.monotonic() + (3 if mode == "scale" else 0.8)
+            deadline = time.monotonic() + (14 if target else 3 if mode == "scale" else 0.8)
         time.sleep(0.005)
 
 
@@ -349,6 +369,15 @@ def run_card(card, events, compositor, mode, signals=None):
 
 
 def trial(mode, folder, qml):
+    target = mode in ("portrait", "portrait-selftest")
+    config = BASE / "bench.kdl"
+    if mode == "portrait-test" or target:
+        mode = "half" if target else "scale"
+        base = config.read_text()
+        require(base.count("scale 2.5") == 1, "unexpected bench configuration")
+        config = folder / "portrait.kdl"
+        with config.open("x") as kdl:
+            kdl.write(base.replace("scale 2.5", 'scale 2.5\n    transform "90"'))
     policy = mode in ("touch", "motion", "power")
     if policy:
         health()
@@ -356,7 +385,7 @@ def trial(mode, folder, qml):
                 b"lenovo,y900" in Path("/sys/firmware/devicetree/base/compatible").read_bytes().split(b"\0"),
                 "board not accessible")
     signals = queue.SimpleQueue()
-    compositor = subprocess.Popen([NIRI, "-c", BASE / "bench.kdl"], stdin=subprocess.DEVNULL,
+    compositor = subprocess.Popen([NIRI, "-c", config], stdin=subprocess.DEVNULL,
                                   stderr=subprocess.PIPE if mode in ("scale", "half", "half-power") else None,
                                   text=True, errors="replace")
     card = None
@@ -378,6 +407,10 @@ def trial(mode, folder, qml):
             args += ["--", "--" + mode]
         elif mode == "half-power":
             args += ["--", "--power"]
+        elif target:
+            args += ["--", "--target"]
+            if "NIRI_Y900_PORTRAIT_FIXTURE" in os.environ:
+                args += ["--synthetic"]
         events = queue.SimpleQueue()
         card = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                 text=True, errors="replace", stdin=subprocess.DEVNULL)
@@ -419,10 +452,14 @@ def launch(mode, folder, qml):
                RUST_LOG="info,niri::backend::tty::y900_dfps=debug")
     if mode in ("touch", "motion", "power"):
         env["NIRI_Y900_DFPS"] = "1"
-    if mode == "scale":
+    if mode == "portrait-selftest":
+        env["NIRI_Y900_PORTRAIT_FIXTURE"] = "1"
+    if mode in ("portrait-test", "portrait", "portrait-selftest"):
+        env["NIRI_Y900_PORTRAIT"] = "90"
+    if mode in ("scale", "portrait-test"):
         env.update(NIRI_Y900_TEST_ONLY="1920x1280", NIRI_Y900_RENDER_SCRATCH="1",
                    NIRI_Y900_PRIVATE_PROBE="1920x1280")
-    if mode in ("half", "half-power"):
+    if mode in ("half", "half-power", "portrait", "portrait-selftest"):
         env["NIRI_Y900_HALF_LAB"] = "1920x1280"
     if mode == "half-power":
         env["NIRI_Y900_STATIC_POWER"] = "168"

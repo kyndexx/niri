@@ -11,6 +11,7 @@ Window {
     visibility: Window.FullScreen
 
     readonly property bool touchRequested: Qt.application.arguments.indexOf("--touch") >= 0
+    readonly property bool targetRequested: Qt.application.arguments.indexOf("--target") >= 0
     readonly property bool motionRequested: !touchRequested && Qt.application.arguments.indexOf("--motion") >= 0
     property int touchStep: 0
     readonly property real unit: Math.min(width / 1536, height / 1024)
@@ -117,6 +118,7 @@ Window {
             }
 
             Column {
+                visible: !card.targetRequested
                 y: 0.65 * half.height
                 width: half.width
                 spacing: 18 * card.unit
@@ -218,6 +220,36 @@ Window {
     }
 
     Rectangle {
+        id: target
+        visible: card.targetRequested
+        width: 156 * card.unit
+        height: width
+        radius: width / 2
+        x: card.width * 0.29 - radius
+        y: card.height * 0.71 - radius
+        color: "#ffad42"
+        border.color: "#272018"
+        border.width: 5 * card.unit
+        Text {
+            anchors.centerIn: parent
+            text: "+"
+            color: "#161616"
+            font.pixelSize: 98 * card.unit
+        }
+    }
+
+    Text {
+        visible: card.targetRequested
+        anchors.horizontalCenter: parent.horizontalCenter
+        y: card.height * 0.82
+        text: Qt.application.arguments.indexOf("--synthetic") >= 0
+              ? "触摸坐标自检中，无需操作，稍后自动返回"
+              : "等 6 秒，轻点橙色圆心一次，随后自动返回"
+        color: "#151515"
+        font.pixelSize: 36 * card.unit
+    }
+
+    Rectangle {
         id: marker
         visible: false
         property bool alternate: false
@@ -237,6 +269,13 @@ Window {
                 if (p.x >= exitButton.x && p.x <= exitButton.x + exitButton.width
                         && p.y >= exitButton.y && p.y <= exitButton.y + exitButton.height) {
                     card.finish()
+                    return
+                }
+                if (card.targetRequested) {
+                    const dx = p.x - target.x - target.radius
+                    const dy = p.y - target.y - target.radius
+                    console.log(dx * dx + dy * dy <= target.radius * target.radius
+                                ? "Y900_CARD_TARGET" : "Y900_CARD_TOUCH")
                     return
                 }
                 if (card.touchRequested) {

@@ -197,13 +197,16 @@ pub(super) fn probe(tty: &mut Tty, niri: &Niri, render: bool) -> anyhow::Result<
     if render {
         ensure!(
             dev.render_node == Some(tty.primary_render_node)
-                && output.current_transform() == Transform::Normal
+                && (output.current_transform() == Transform::Normal
+                    || (output.current_transform() == Transform::_90
+                        && std::env::var("NIRI_Y900_PORTRAIT").as_deref() == Ok("90")
+                        && std::env::var_os("NIRI_Y900_PRIVATE_PROBE").is_some()))
                 && matches!(state.redraw_state, RedrawState::Idle)
                 && !state.unfinished_animations_remain
                 && !state.hdr_scanout_active
                 && !surface.ipc_color_pending
                 && surface.last_blend == Some(None),
-            "scratch render requires idle, unrotated, single-GPU SDR"
+            "scratch render requires idle, supported orientation, single-GPU SDR"
         );
     }
     ensure!(
