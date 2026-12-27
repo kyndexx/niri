@@ -1,6 +1,6 @@
 # Y900 discrete refresh and DPU scaling experiments
 
-Both features are off by default. Keep the packaged session and the user's
+All three features are off by default. Keep the packaged session and the user's
 saved VRR preference intact. Use separate, coordinated
 [temporary graphical sessions](lab/README.md) for hardware trials.
 
@@ -8,11 +8,13 @@ saved VRR preference intact. Use separate, coordinated
   during interaction or motion. See [policy and recovery](#experimental-discrete-refresh-policy).
 - `y900-test-only` checks a 1920×1280 AR24 framebuffer on the 3840×2560
   primary plane. It never presents that buffer or changes desktop rendering.
+- `y900-half-lab` permits one isolated primary flip and return after a separate
+  successful probe. The desktop continues to use its native rendering size.
 
 ## Build in a disposable Linux copy
 
 Use neighboring copies of the niri and Smithay `y900/display-probe` trees.
-The tested niri base is `cc1c407a2e` with this series. Smithay `13994d5`
+The tested niri base is `cc1c407a2e` with this series. Smithay `59af085`
 includes the guarded atomic transaction, manual mode tickets, VT handoff
 and scratch renderer on top of `9d669a11`. Keep dependency and target caches inside
 the project. Use a complete Linux checkout for each tree.
@@ -30,12 +32,12 @@ assert data.count(ref) == 2
 data = data.replace(ref, 'path = "../smithay"', 1)
 p.write_text(data.replace(ref, 'path = "../smithay/smithay-drm-extras"', 1))
 PY
-cargo check -p niri --features y900-dfps,y900-test-only
+cargo check -p niri --features y900-dfps,y900-test-only,y900-half-lab
 cargo check --locked -p niri
 LIBGL_ALWAYS_SOFTWARE=1 EGL_PLATFORM=surfaceless cargo test --locked -p niri \
-  --lib --features y900-dfps,y900-test-only y900 -- --test-threads=1
+  --lib --features y900-dfps,y900-test-only,y900-half-lab y900 -- --test-threads=1
 cargo test --locked -p niri-ipc --lib
-cargo build --locked -p niri --bin niri --features y900-dfps,y900-test-only
+cargo build --locked -p niri --bin niri --features y900-dfps,y900-test-only,y900-half-lab
 ```
 
 Keep the checked-in lockfile and source URLs unchanged in the maintenance

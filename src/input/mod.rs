@@ -1015,6 +1015,19 @@ impl State {
     }
 
     pub fn do_action(&mut self, action: Action, allow_when_locked: bool, time: InputTime) {
+        #[cfg(feature = "y900-half-lab")]
+        if crate::backend::tty::y900_half::requested()
+            && matches!(
+                &action,
+                Action::Screenshot(..)
+                    | Action::ScreenshotScreen(..)
+                    | Action::ScreenshotWindow(..)
+                    | Action::ScreenshotWindowById { .. }
+                    | Action::ConfirmScreenshot { .. }
+            )
+        {
+            return;
+        }
         // Compositor policy for shells that own window drops (Dux Zones): it must
         // work regardless of lock state and applies immediately, even mid-drag.
         if let Action::SetNativeWindowArrangement { enabled } = &action {

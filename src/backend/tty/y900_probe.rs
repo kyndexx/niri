@@ -84,6 +84,18 @@ impl Drop for ScratchFb<'_> {
 fn safe_kernel() -> bool {
     std::fs::read_to_string("/sys/module/msm/parameters/y900_test_only_safe")
         .is_ok_and(|value| value.trim() == "Y")
+        && [
+            ("y900_dfps", "N"),
+            ("y900_dfps_fault", "N"),
+            ("y900_dfps_switches", "0"),
+        ]
+        .into_iter()
+        .all(|(name, expected)| {
+            std::fs::read_to_string(format!("/sys/module/msm/parameters/{name}"))
+                .is_ok_and(|value| value.trim() == expected)
+        })
+        && std::env::var_os("NIRI_Y900_DFPS").is_none()
+        && std::env::var_os("NIRI_Y900_HALF_LAB").is_none()
 }
 
 fn scale_checks() -> anyhow::Result<u64> {

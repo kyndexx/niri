@@ -42,7 +42,9 @@ def verify_source(text):
         'std::env::var_os("NIRI_Y900_RENDER_SCRATCH")', "None => false,",
         'Some(value) if value == "1" => true,', "Some(_) => return,",
         "tty_checked()", '"/sys/module/msm/parameters/y900_test_only_safe"',
-        'value.trim() == "Y"', '"/sys/module/msm/parameters/y900_2x_checks"',
+        'value.trim() == "Y"', '("y900_dfps", "N")', '("y900_dfps_fault", "N")',
+        '("y900_dfps_switches", "0")', 'var_os("NIRI_Y900_DFPS").is_none()',
+        'var_os("NIRI_Y900_HALF_LAB").is_none()', '"/sys/module/msm/parameters/y900_2x_checks"',
         "tty.is_active()", "ensure!(safe_kernel()", "scale_checks()?;",
         "tty.dfps.is_none()", '"lenovo-tb522fu"', "needs_dsi_handoff(", "!drm.is_legacy()",
         "!drm.commit_pending()", "idle_composited_primary()", "Fourcc::Argb8888",
@@ -82,6 +84,7 @@ class Contract(unittest.TestCase):
     def test_pins_and_feature(self):
         cargo = (self.stage / "niri/Cargo.toml").read_text(encoding="utf-8")
         self.assertEqual(cargo.count('rev = "' + PIN + '"'), 2)
+        self.assertIn('y900-half-lab = []', cargo)
         self.assertIn('[features]\ny900-test-only = []\ndefault = ["dbus", "systemd", "xdp-gnome-screencast"]', cargo)
         tty = (self.stage / "niri" / TTY).read_text(encoding="utf-8")
         self.assertEqual(tty.count('#[cfg(feature = "y900-test-only")]'), 2)
@@ -107,10 +110,39 @@ class Contract(unittest.TestCase):
     def test_candidate_and_cleanup(self):
         verify_source(self.probe)
 
+    def test_policy_only_changes_invalidate_copied_profiles(self):
+        management = (ROOT / "niri/src/protocols/output_management.rs").read_text(encoding="utf-8")
+        self.assertIn("old.y900_dfps != conf.y900_dfps", management)
+        self.assertIn("self.current_config.find(&name) != new_config.find(&name)", management)
+        self.assertEqual(management.count("self.invalidate_configurations()"), 2)
+        self.assertIn("current_config.current_mode == Some(index)", management)
+        self.assertIn("output.y900_dfps.is_some() && output.vrr_enabled == vrr.is_some()", management)
+
+    def test_half_trial_is_separate_and_bounded(self):
+        half = (ROOT / "niri/src/backend/tty/y900_half.rs").read_text(encoding="utf-8")
+        backend = (ROOT / "smithay/src/backend/drm/compositor/y900_half.rs").read_text(encoding="utf-8")
+        for src, tokens in [
+            (half, ['"NIRI_Y900_DFPS"', '"NIRI_Y900_TEST_ONLY"', '"NIRI_Y900_RENDER_SCRATCH"',
+                    "half_lab_clients == 1", "Timer::from_deadline(deadline)", "y900_queue_half(",
+                    "submitted == expected", "at >= queued", "std::time::Instant::now() < trial.deadline",
+                    "comp.y900_verify_half(", "Y900_HALF_PRESENTED", "Duration::from_millis(120)",
+                    "Y900_HALF_RESTORING", "comp.y900_queue_native(", "trial.restore_queued = Some(now)"]),
+            (backend, ["self.y900_check_frame(old,", ".test_state(&self.surface, false,",
+                       "checked_candidate(half,", "self.y900_check_frame(old,", "ticket.deadline",
+                       ".page_flip(&self.surface, false, true, true)", "self.pending_frame = Some("]),
+        ]:
+            pos = 0
+            for token in tokens:
+                pos = src.index(token, pos) + len(token)
+        self.assertNotIn(".commit(", backend)
+        self.assertNotIn("y900_queue_half", self.probe)
+
     def test_detects_bad_variants(self):
         for old, new in (
             ("[candidate], false", "[candidate], true"),
             ('value.trim() == "Y"', "true"),
+            ('("y900_dfps", "N")', '("y900_dfps", "Y")'),
+            ('var_os("NIRI_Y900_HALF_LAB").is_none()', "true"),
             ("None => false,", "None => true,"),
             ("RenderTarget::Screencast", "RenderTarget::ScreenCapture"),
             ("target: SCRATCH_TARGET,", "target: RenderTarget::Output,"),

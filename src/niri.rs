@@ -427,6 +427,8 @@ fn surface_offset_to_root(surface: &WlSurface, root: &WlSurface) -> Option<Point
 }
 
 pub struct Niri {
+    #[cfg(feature = "y900-half-lab")]
+    pub(crate) half_lab_clients: u8,
     pub config: Rc<RefCell<Config>>,
 
     /// Output config from the config file.
@@ -3189,6 +3191,11 @@ impl State {
     }
 
     pub fn handle_pick_color(&mut self, tx: async_channel::Sender<Option<niri_ipc::PickedColor>>) {
+        #[cfg(feature = "y900-half-lab")]
+        if crate::backend::tty::y900_half::requested() {
+            let _ = tx.try_send(None);
+            return;
+        }
         let pointer = self.niri.seat.get_pointer().unwrap();
         let start_data = PointerGrabStartData {
             focus: None,
@@ -4624,17 +4631,19 @@ impl Niri {
         output_management_state.on_config_changed(config_.outputs.clone());
         let output_power_manager_state =
             OutputPowerManagerState::new::<State, _>(&display_handle, client_is_unrestricted);
+        #[cfg(feature = "y900-half-lab")]
+        fn can_capture(client: &Client) -> bool {
+            !crate::backend::tty::y900_half::requested() && client_is_unrestricted(client)
+        }
+        #[cfg(not(feature = "y900-half-lab"))]
+        let can_capture = client_is_unrestricted;
         let screencopy_state =
-            ScreencopyManagerState::new::<State, _>(&display_handle, client_is_unrestricted);
+            ScreencopyManagerState::new::<State, _>(&display_handle, can_capture);
         let image_capture_source_state = ImageCaptureSourceState::new();
-        let output_capture_source_state = OutputCaptureSourceState::new_with_filter::<State, _>(
-            &display_handle,
-            client_is_unrestricted,
-        );
-        let image_copy_capture_state = ImageCopyCaptureState::new_with_filter::<State, _>(
-            &display_handle,
-            client_is_unrestricted,
-        );
+        let output_capture_source_state =
+            OutputCaptureSourceState::new_with_filter::<State, _>(&display_handle, can_capture);
+        let image_copy_capture_state =
+            ImageCopyCaptureState::new_with_filter::<State, _>(&display_handle, can_capture);
         let viewporter_state = ViewporterState::new::<State>(&display_handle);
         let background_effect_state = BackgroundEffectState::new::<State>(&display_handle);
         let xdg_foreign_state = XdgForeignState::new::<State>(&display_handle);
@@ -4878,6 +4887,8 @@ impl Niri {
 
         drop(config_);
         let mut niri = Self {
+            #[cfg(feature = "y900-half-lab")]
+            half_lab_clients: 0,
             config,
             config_file_output_config,
             config_file_watcher: None,
@@ -5090,6 +5101,13 @@ impl Niri {
     }
 
     pub fn insert_client(&mut self, client: NewClient) {
+        #[cfg(feature = "y900-half-lab")]
+        if crate::backend::tty::y900_half::requested() {
+            self.half_lab_clients = self.half_lab_clients.saturating_add(1);
+            if self.half_lab_clients != 1 || client.credentials_unknown {
+                return;
+            }
+        }
         let NewClient {
             client,
             restricted,

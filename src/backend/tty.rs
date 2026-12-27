@@ -1,5 +1,7 @@
 #[cfg(feature = "y900-dfps")]
 mod y900_dfps;
+#[cfg(feature = "y900-half-lab")]
+pub(crate) mod y900_half;
 #[cfg(feature = "y900-test-only")]
 mod y900_probe;
 
@@ -212,6 +214,8 @@ fn scanout_formats(
 }
 
 pub struct Tty {
+    #[cfg(feature = "y900-half-lab")]
+    half: Option<y900_half::Trial>,
     #[cfg(feature = "y900-dfps")]
     dfps: Option<y900_dfps::Driver>,
     config: Rc<RefCell<Config>>,
@@ -762,6 +766,8 @@ impl Tty {
         event_loop: LoopHandle<'static, State>,
     ) -> anyhow::Result<Self> {
         let _span = tracy_client::span!("Tty::new");
+        #[cfg(feature = "y900-half-lab")]
+        y900_half::listen(&event_loop)?;
 
         let (session, notifier) = LibSeatSession::new().context(
             "Error creating a session. This might mean that you're trying to run niri on a TTY \
@@ -846,6 +852,8 @@ impl Tty {
         info!("using as the render node: {node_path}");
 
         Ok(Self {
+            #[cfg(feature = "y900-half-lab")]
+            half: None,
             config,
             session,
             udev_dispatcher,
@@ -907,6 +915,8 @@ impl Tty {
 
     fn on_udev_event(&mut self, niri: &mut Niri, event: UdevEvent) {
         let _span = tracy_client::span!("Tty::on_udev_event");
+        #[cfg(feature = "y900-half-lab")]
+        self.abort_half("on_udev_event");
 
         match event {
             UdevEvent::Added { device_id, path } => {
@@ -947,6 +957,8 @@ impl Tty {
 
         match event {
             SessionEvent::PauseSession => {
+                #[cfg(feature = "y900-half-lab")]
+                self.abort_half("session paused");
                 debug!("pausing session");
 
                 // We won't receive key or button releases for whatever is held down while the
@@ -2297,6 +2309,21 @@ impl Tty {
         }
 
         let submitted = surface.compositor.frame_submitted();
+        #[cfg(feature = "y900-half-lab")]
+        if self.half.is_some() {
+            // The only two lab submissions carry empty client feedback.
+            // Ok(None) cannot acknowledge either flip. Leave the deadline armed.
+            if !matches!(submitted, Ok(None)) {
+                self.half_boundary(
+                    niri,
+                    &output,
+                    submitted.ok().flatten().map(|(_, queued)| queued),
+                    meta.sequence,
+                    presentation_time,
+                );
+            }
+            return;
+        }
         // A late flip after clear() no longer owns a pending buffer. Leave any new
         // redraw or timer alone.
         if matches!(submitted, Ok(None)) {
@@ -2450,6 +2477,8 @@ impl Tty {
         target_presentation_time: Duration,
     ) -> RenderResult {
         let span = tracy_client::span!("Tty::render");
+        #[cfg(feature = "y900-half-lab")]
+        self.abort_half("render");
 
         let mut rv = RenderResult::Skipped;
 
@@ -3009,6 +3038,8 @@ impl Tty {
     }
 
     pub fn set_gamma(&mut self, output: &Output, ramp: Option<Vec<u16>>) -> anyhow::Result<()> {
+        #[cfg(feature = "y900-half-lab")]
+        self.abort_half("gamma change");
         let tty_state = output.user_data().get::<TtyOutputState>().unwrap();
         let crtc = tty_state.crtc;
 
@@ -3239,6 +3270,8 @@ impl Tty {
     }
 
     pub fn set_monitors_active(&mut self, active: bool) {
+        #[cfg(feature = "y900-half-lab")]
+        self.abort_half("monitor power change");
         // We only disable the CRTC here, this will also reset the
         // surface state so that the next call to `render_frame` will
         // always produce a new frame and `queue_frame` will change
@@ -3276,6 +3309,8 @@ impl Tty {
         if output_state.frame_clock.vrr() == enable_vrr {
             return;
         }
+        #[cfg(feature = "y900-half-lab")]
+        self.abort_half("VRR change");
         for (&node, device) in self.devices.iter_mut() {
             for (&crtc, surface) in device.surfaces.iter_mut() {
                 if tty_state.node == node && tty_state.crtc == crtc {
@@ -3308,6 +3343,8 @@ impl Tty {
     }
 
     pub fn update_ignored_nodes_config(&mut self, niri: &mut Niri) {
+        #[cfg(feature = "y900-half-lab")]
+        self.abort_half("device configuration");
         let _span = tracy_client::span!("Tty::update_ignored_nodes_config");
 
         // If we're inactive, we can't do anything, but we'll recompute in ActivateSession.
@@ -3375,6 +3412,8 @@ impl Tty {
 
     pub fn on_output_config_changed(&mut self, niri: &mut Niri) {
         let _span = tracy_client::span!("Tty::on_output_config_changed");
+        #[cfg(feature = "y900-half-lab")]
+        self.abort_half("on_output_config_changed");
 
         // If we're inactive, we can't do anything, so just set a flag for later.
         if !self.session.is_active() {
