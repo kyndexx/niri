@@ -11,7 +11,8 @@ screen interruption and separately for each required reboot.
    Verify the expected ARM64 binary digest independently. Use the controller
    and matching display module from the Linux maintenance tree.
 2. Stage `niri`, `guard.py`, `seat.py`, `bench.kdl`, `LabCard.qml` and Linux
-   `y900/display/watch_dfps.py` and `y900/display/power/refresh_power.py`
+   `y900/display/watch_dfps.py`, `y900/display/scale_route.py` and
+   `y900/display/power/refresh_power.py`
    in a new root-owned `/run/y900-display-niri`.
    Include the reviewed read-only `check_console.py` from
    `y900-porting/packages/tb522fu-usb-getty/` (USB-getty fix `9064ab5`).
@@ -98,7 +99,22 @@ continuity and automatic return before moving to a separate driver trial.
   the trial. Check the original seat even after interruption.
 - `scale` requires the separate scaling profile. The deliberate probe chord
   is documented in the [probe instructions](../README.md#experimental-run-boundary).
-  No automatic change of resolution or real scaled scanout occurs here.
+  Wait four seconds on the stable card before the chord. Require a rendered
+  TEST_ONLY result, an increased kernel check count and the same native
+  framebuffer on the same plane before and after. No scaled scanout occurs.
+  A verified return creates a root-only `scale.passed` in this runtime.
+- `half` is a separate one-shot request. Keep the same immutable bundle
+  and boot. The guard consumes the probe receipt and samples the native
+  2-DMA route before permitting the card process to send the datagram.
+  The synthetic scene must be the only fullscreen client. Require ordered
+  queue, presentation, restoration start and completion events. Between
+  presentation and restoration (120 ms hold), the supervisor must see a
+  different 1920×1280 framebuffer on the same primary using four VIGs.
+  It must then see the original 3840×2560 framebuffer and two DMA pairs.
+  The compositor enforces one 500 ms deadline including the return. If it
+  loses ownership it never replays old contents. The supervisor returns
+  to the original session on missing evidence or an error. A successful
+  trial establishes neither sustained operation nor battery savings.
 
 ## Exit and recovery
 
@@ -145,3 +161,21 @@ private directory and markers, and remove them only after checking the
 owner and process exit. The PAM process may log under its session scope.
 Filter messages by the start time of this run as well as the service name.
 These VM checks do not validate the panel, GPU or the tablet's seat.
+
+## TB522FU graphical controls on 2026-12-27
+
+The private ARM64 binary built with Smithay `59af085` passed KDL validation,
+QML lint and all 36 filtered Y900 headless tests. Inactive PAM rehearsals
+preserved the original seat. The original driver control produced 3237
+continuous 120 Hz intervals in 26.98 s, maximum 8.337 ms. The operator
+confirmed both halves stayed visible and entry and exit were normal.
+
+With the single-boot test driver, both motion and touch followed
+120 → 60 → 120 → 60 → 120. The motion run had 2631 intervals, the tap
+run 2455. Neither had a missing or unclassified interval. Independent
+8 s observers in the motion run saw 806 and 799 intervals respectively.
+The operator reported synchronous halves, visible touch feedback and no
+blackout, flashing or console text. This checks one tap and one synthetic
+animation. It does not measure input-to-photon latency, long drags,
+application frame rates or the packaged desktop. See the Linux results
+directory for the experimental conditions.

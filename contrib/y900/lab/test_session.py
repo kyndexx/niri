@@ -1,5 +1,6 @@
 """Exercise exclusive-session fail-safes without a DRM device or a seat."""
 import importlib.util
+import io
 from contextlib import ExitStack
 from pathlib import Path
 import unittest
@@ -279,6 +280,64 @@ class Checks(unittest.TestCase):
                 self.assertEqual(env["HOME"], str(Path("/private/home")))
                 self.assertEqual("NIRI_Y900_DFPS" in env, mode in ("touch", "motion", "power"))
                 self.assertEqual("NIRI_Y900_TEST_ONLY" in env, mode == "scale")
+                self.assertEqual("NIRI_Y900_HALF_LAB" in env, mode == "half")
+
+    def test_test_only_pass_requires_rendered_success_marker(self):
+        for lines, accepted in [
+            ("Y900 TEST_ONLY passed for 1920x1280 -> 3840x2560; rendered=true; no flip", True),
+            ("Y900 TEST_ONLY passed for 1920x1280 -> 3840x2560; rendered=false; no flip", False),
+            ("Y900 TEST_ONLY unavailable or failed: ioctl", False),
+            ("", False),
+        ]:
+            signals = seat.queue.SimpleQueue()
+            seat.compositor_events(io.StringIO(lines), signals)
+            fake = Mock(poll=lambda: None)
+            with patch.object(seat, "read", return_value="tty8"), patch.object(seat, "log"), \
+                    patch.object(seat, "ready_state"), patch.object(Path, "touch"), \
+                    patch.object(seat.time, "monotonic", side_effect=[0, 1, 26]), \
+                    patch.object(seat.time, "sleep"):
+                args = fake, seat.queue.SimpleQueue(), fake, "scale", signals, self.folder
+                if accepted:
+                    self.assertTrue(seat.run_scale(*args))
+                else:
+                    with self.assertRaises(RuntimeError):
+                        seat.run_scale(*args)
+
+    def test_scaled_flip_needs_native_proof_and_all_markers_in_order(self):
+        for ready, observations in [(True, "QUEUED PRESENTED RESTORING RESTORED"),
+                                     (False, ""), (True, "REJECTED"),
+                                     (True, "QUEUED RESTORED"), (True, "QUEUED PRESENTED UNKNOWN")]:
+            fake = Mock(poll=lambda: None)
+            signals = seat.queue.SimpleQueue()
+            signals.put("READY")
+
+            def send(payload, address):
+                self.assertEqual(payload, b"1920x1280")
+                for event in observations.split():
+                    signals.put(event)
+
+            with patch.object(seat, "read", return_value="tty8"), patch.object(seat, "log"), \
+                    patch.object(seat, "ready_state"), patch.object(Path, "touch"), \
+                    patch.object(Path, "exists", return_value=ready), \
+                    patch.object(seat.time, "monotonic", side_effect=[0, 4, 4, 4, 4.1]), \
+                    patch.object(seat.socket, "AF_UNIX", 1, create=True), \
+                    patch.object(seat.time, "sleep"), patch.object(seat.socket, "socket") as sock:
+                sock.return_value.__enter__.return_value.sendto.side_effect = send
+                args = fake, seat.queue.SimpleQueue(), fake, "half", signals, self.folder
+                if "RESTORING" in observations:
+                    self.assertTrue(seat.run_scale(*args))
+                else:
+                    with self.assertRaises(RuntimeError):
+                        seat.run_scale(*args)
+                self.assertEqual(sock.call_count, int(ready))
+
+    def test_route_requires_two_buffers_on_one_plane_then_same_native(self):
+        native = ("primary", 4)
+        guard.verify_route(native, ("primary", 8), True)
+        guard.verify_route(native, native, False)
+        for actual, half in [(native, True), (("primary", 8), False), (("overlay", 8), True)]:
+            with self.assertRaises(RuntimeError):
+                guard.verify_route(native, actual, half)
 
     def simulate(self, *, mode="touch", fault=False, observation=True, toggle=True,
                  stimulus=True, transitions=None):

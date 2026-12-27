@@ -2,6 +2,7 @@
 """Bound a single local Y900 niri trial. Runs under a transient system service."""
 import argparse
 from contextlib import ExitStack
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -20,7 +21,7 @@ PARAMS = Path("/sys/module/msm/parameters")
 QML = "/usr/lib/qt6/bin/qml"
 UNIT = "y900-display-seat.service"
 RESCUE = "y900-display-rescue.service"
-MODES = ("rehearse", "fixed", "touch", "motion", "scale", "power")
+MODES = ("rehearse", "fixed", "touch", "motion", "scale", "power", "half")
 
 
 def log(*parts):
@@ -205,7 +206,7 @@ def ensure_bundle():
     require(os.geteuid() == 0 and Path(__file__).resolve() == BASE / "guard.py"
             and run("findmnt", "-n", "-o", "FSTYPE", "-T", BASE) == "tmpfs", "wrong lab root")
     for name in ("", "guard.py", "seat.py", "niri", "bench.kdl", "LabCard.qml",
-                 "watch_dfps.py", "check_console.py", "refresh_power.py"):
+                 "watch_dfps.py", "check_console.py", "refresh_power.py", "scale_route.py"):
         path = BASE / name
         info = path.lstat()
         require(path.resolve() == path and info.st_uid == 0 and not info.st_mode & 0o022
@@ -262,8 +263,19 @@ def preflight(user, mode):
     elif mode != "rehearse":
         require((PARAMS / "y900_dfps_fault").read_text().strip() == "N" and
                 (PARAMS / "y900_test_only_safe").read_text().strip() == "Y", "driver not ready")
-        require((PARAMS / "y900_dfps").read_text().strip() == ("N" if mode == "scale" else "Y"),
+        scaling = mode in ("scale", "half")
+        require((PARAMS / "y900_dfps").read_text().strip() == ("N" if scaling else "Y"),
                 "wrong profile")
+        if scaling:
+            scale_health()
+            ticket = BASE / "scale.passed"
+            if mode == "half":
+                info = ticket.lstat()
+                require(stat.S_ISREG(info.st_mode) and info.st_uid == 0 and info.st_nlink == 1
+                        and info.st_mode & 0o777 == 0o600 and ticket.read_text() == str(scale_health()),
+                        "missing or stale probe result")
+            else:
+                require(not os.path.lexists(ticket), "existing probe result")
     log("ready", mode)
     return sid, owner, panel
 
@@ -366,8 +378,42 @@ def collect_power(folder):
         report.write(data)
 
 
+def scale_health():
+    for key, expected in (("y900_dfps", "N"), ("y900_dfps_switches", "0"),
+                          ("y900_test_only_safe", "Y"), ("y900_dfps_fault", "N")):
+        require((PARAMS / key).read_text().strip() == expected, "unsafe scale driver")
+    count = int((PARAMS / "y900_2x_checks").read_text())
+    require(count >= 0, "invalid scale counter")
+    return count
+
+
+def snapshot(panel, half):
+    spec = importlib.util.spec_from_file_location("route", BASE / "scale_route.py")
+    route = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(route)
+    card = panel.name.split("-")[0].removeprefix("card")
+    text = (Path("/sys/kernel/debug/dri") / card / "state").read_text()
+    result = route.inspect_route(text, half)
+    # Keep object identities in memory only. Smithay additionally checks MODE_ID.
+    plane, = [body for body in re.split(r"(?m)^(?=(?:plane|crtc|connector)\[)", text)
+              if body.startswith("plane[") and re.search(r"(?m)^\s+fb=[1-9]", body)]
+    log("route", result["kms_route"])
+    return plane.splitlines()[0], route.field(plane, "fb")
+
+
+def verify_route(native, observed, half):
+    require(native[0] == observed[0] and (native[1] != observed[1]) == half,
+            "unexpected primary or framebuffer")
+
+
 def run_supervised(sid, user, owner, mode, panel, folder, stack):
     observer = None
+    native = None
+    presented = False
+    if mode in ("half", "scale"):
+        baseline = scale_health()
+        if mode == "half":
+            (BASE / "scale.passed").unlink()
     ok = BASE / (folder.name + ".ready")
     lab, leader = start_user(folder, user, mode, sid)
     identity = sid, user, owner, lab, leader
@@ -427,11 +473,26 @@ def run_supervised(sid, user, owner, mode, panel, folder, stack):
                 ok.touch(exist_ok=False)
             if observer and observer.poll() is not None:
                 raise RuntimeError("observer exited early")
-            time.sleep(0.06)
+            if mode in ("half", "scale") and visible and native is None:
+                native = snapshot(panel, False)
+                require(scale_health() == baseline, "premature scaling request")
+                ok.touch(exist_ok=False)
+            if mode == "half" and not presented and (folder / "presented").exists():
+                verify_route(native, snapshot(panel, True), True)
+                require(not (folder / "restoring").exists(), "missed half observation")
+                presented = True
+            time.sleep(0.008 if mode == "half" else 0.06)
         check_rescue()
         require((folder / "success").exists() and active() == "tty8",
                 "trial stopped before completion")
         check_panel(panel)
+        if mode in ("half", "scale"):
+            require(native is not None and scale_health() > baseline, "no verified scaler check")
+            if mode == "half":
+                require(presented and (folder / "restored").exists(), "incomplete flip evidence")
+            else:
+                require((folder / "tested").exists(), "no rendered TEST_ONLY")
+            verify_route(native, snapshot(panel, False), False)
         if mode == "power":
             collect_power(folder)
     finally:
@@ -486,6 +547,9 @@ def main():
     require(require_owner(sid, args.user, False) == owner
             and active() == "tty1", "owner not restored")
     check_console()
+    if args.mode == "scale":
+        with (BASE / "scale.passed").open("x") as passed:
+            passed.write(str(scale_health()))
     log("verified return", args.mode)
 
 

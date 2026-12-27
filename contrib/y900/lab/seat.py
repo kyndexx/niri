@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import queue
 import re
+import socket
 import subprocess
 import sys
 import threading
@@ -15,7 +16,7 @@ BASE = Path("/run/y900-display-niri")
 NIRI = BASE / "niri"
 PARAMS = Path("/sys/module/msm/parameters")
 VT = Path("/sys/class/tty/tty0/active")
-MODES = ("fixed", "touch", "motion", "scale", "power")
+MODES = ("fixed", "touch", "motion", "scale", "power", "half")
 
 
 def require(ok, why):
@@ -157,7 +158,48 @@ def run_power(card, events, compositor, folder):
     return True
 
 
-def run_card(card, events, compositor, mode):
+def compositor_events(stream, result):
+    for line in stream:
+        if "Y900 TEST_ONLY passed for 1920x1280 -> 3840x2560; rendered=true; no flip" in line:
+            result.put("TESTED")
+        elif "Y900 TEST_ONLY unavailable or failed" in line:
+            result.put("REJECTED")
+        elif match := re.search(r"\bY900_HALF_([A-Z]+)\b", line):
+            result.put(match[1])
+
+
+def run_scale(card, events, compositor, mode, signals, folder):
+    # A successful session start is not evidence of a successful test.
+    stages = (["TESTED"] if mode == "scale" else
+              ["READY", "QUEUED", "PRESENTED", "RESTORING", "RESTORED"])
+    sent = False
+    start = time.monotonic()
+    deadline = start + (24 if mode == "scale" else 6)
+    while True:
+        require(card.poll() is None and compositor.poll() is None and events.empty()
+                and read(VT) == "tty8", "scale trial interrupted")
+        require(time.monotonic() < deadline, "missing scale evidence")
+        while not signals.empty():
+            signal = signals.get_nowait()
+            require(stages and stages.pop(0) == signal, "unexpected or failed scale event")
+            require(mode == "scale" or signal == "READY" or sent, "unsolicited flip")
+            if signal in ("TESTED", "PRESENTED", "RESTORING", "RESTORED"):
+                (folder / signal.lower()).touch(exist_ok=False)
+            log("scale", signal)
+        if not stages:
+            ready_state(False)
+            return True
+        if mode == "half" and not sent and stages[0] == "QUEUED" and time.monotonic() >= start + 4:
+            require((BASE / (folder.name + ".ready")).exists(), "no native route snapshot")
+            with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as sock:
+                sock.settimeout(0.2)
+                sock.sendto(b"1920x1280", str(folder / "xdg/y900-half-once"))
+            sent = True
+            deadline = time.monotonic() + 0.8
+        time.sleep(0.005)
+
+
+def run_card(card, events, compositor, mode, signals=None):
     policy = mode in ("touch", "motion")
     expected = mode if policy else "fixed"
     start = None
@@ -179,6 +221,8 @@ def run_card(card, events, compositor, mode):
                 (folder / "visible").touch()
                 if mode == "power":
                     return run_power(card, events, compositor, folder)
+                if mode in ("scale", "half"):
+                    return run_scale(card, events, compositor, mode, signals, folder)
             elif event == "EXIT":
                 return
             elif policy:
@@ -257,9 +301,15 @@ def trial(mode, folder, qml):
         require(read(Path("/etc/tb522fu/board")) == "lenovo-tb522fu" and
                 b"lenovo,y900" in Path("/sys/firmware/devicetree/base/compatible").read_bytes().split(b"\0"),
                 "board not accessible")
-    compositor = subprocess.Popen([NIRI, "-c", BASE / "bench.kdl"], stdin=subprocess.DEVNULL)
+    signals = queue.SimpleQueue()
+    compositor = subprocess.Popen([NIRI, "-c", BASE / "bench.kdl"], stdin=subprocess.DEVNULL,
+                                  stderr=subprocess.PIPE if mode in ("scale", "half") else None,
+                                  text=True, errors="replace")
     card = None
     try:
+        if compositor.stderr:
+            threading.Thread(target=compositor_events, args=(compositor.stderr, signals),
+                             daemon=True).start()
         deadline = time.monotonic() + 6
         while True:
             require(compositor.poll() is None and time.monotonic() < deadline, "niri not ready")
@@ -275,8 +325,12 @@ def trial(mode, folder, qml):
         events = queue.SimpleQueue()
         card = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                 text=True, errors="replace", stdin=subprocess.DEVNULL)
+        if mode == "half":
+            name = folder / "xdg/y900-lab-card.pid"
+            with os.fdopen(os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as f:
+                print(card.pid, file=f)
         threading.Thread(target=card_output, args=(card.stdout, events), daemon=True).start()
-        if run_card(card, events, compositor, mode):
+        if run_card(card, events, compositor, mode, signals):
             (folder / "success").touch(exist_ok=False)
     finally:
         # Keep the scanout alive until the owner has their VT back.
@@ -311,6 +365,8 @@ def launch(mode, folder, qml):
         env["NIRI_Y900_DFPS"] = "1"
     if mode == "scale":
         env.update(NIRI_Y900_TEST_ONLY="1920x1280", NIRI_Y900_RENDER_SCRATCH="1")
+    if mode == "half":
+        env["NIRI_Y900_HALF_LAB"] = "1920x1280"
     (folder / "waiting").touch()
     release = BASE / (folder.name + ".release")
     for _ in range(320):
